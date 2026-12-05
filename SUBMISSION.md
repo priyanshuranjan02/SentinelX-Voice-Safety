@@ -4,7 +4,8 @@
 **Institution & Roll Identifier:** VIT Bhopal University — 23BAI10691<br>
 **GitHub Repository Link:** https://github.com/priyanshuranjan02/SentinelX-Voice-Safety<br>
 **Submission Deadline:** Sunday, December 6, 2026, 5:00 PM IST<br>
-**Target Commit Hash:** [Record only after final review and freeze; current worktree is uncommitted]
+**Reviewed Implementation Commit:** `46b70242a8109fb7d14948cca603cdaf98bdb994`<br>
+**Final Submission Commit:** Recorded separately after the metadata commit.
 
 ## 1. Problem Definition
 
