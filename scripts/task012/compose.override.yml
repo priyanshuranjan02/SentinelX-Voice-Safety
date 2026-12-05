@@ -1,0 +1,52 @@
+# Isolated Task 012 runtime. Compose project name creates a separate named volume;
+# this file points app services only at sentinelx_test and Redis logical DB 15.
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: sentinelx_test
+    ports: !override
+      - "127.0.0.1:${TASK012_POSTGRES_PORT:-55432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinelx -d sentinelx_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    ports: !override
+      - "127.0.0.1:${TASK012_REDIS_PORT:-56379}:6379"
+  migrate:
+    environment: &task012-app-env
+      APP_ENV: task012
+      DATABASE_URL: postgresql+psycopg://sentinelx:sentinelx@postgres:5432/sentinelx_test
+      REDIS_URL: redis://redis:6379/15
+      PRODUCER_CREDENTIAL_PEPPER: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      CONSUMER_CLAIM_IDLE_MS: "1000"
+      CONSUMER_RECOVERY_INTERVAL_SECONDS: "1"
+      OUTBOX_POLL_INTERVAL_SECONDS: "0.1"
+  api:
+    environment: *task012-app-env
+    ports: !override
+      - "127.0.0.1:${TASK012_API_PORT:-58000}:8000"
+  outbox-publisher:
+    environment: *task012-app-env
+  event-consumer:
+    environment: *task012-app-env
+  finding-projector:
+    environment: *task012-app-env
+  risk-projector:
+    environment: *task012-app-env
+  demo:
+    build: .
+    command: ["python", "-m", "scripts.task012.e2e_smoke"]
+    environment:
+      TASK012_API_URL: http://api:8000
+      TASK012_DATABASE_URL: postgresql+psycopg://sentinelx:sentinelx@postgres:5432/sentinelx_test
+      TASK012_REDIS_URL: redis://redis:6379/15
+      TASK012_CREDENTIAL_PEPPER: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    depends_on:
+      api:
+        condition: service_healthy
+      outbox-publisher:
+        condition: service_started
+      event-consumer:
+        condition: service_started

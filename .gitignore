@@ -10,3 +10,4 @@ dist/
 build/
 *.py[cod]
 .DS_Store
+.sf/

@@ -1,10 +1,17 @@
-.PHONY: run test lint
+.PHONY: run demo test lint consume
 
 run:
+	@test -f .env || cp .env.example .env
 	docker compose up --build
 
+demo:
+	python3 scripts/submission_demo.py
+
 test:
-	python -m pytest
+	python3 -m pytest
 
 lint:
-	ruff check src tests
+	python3 -m ruff check src tests
+
+consume:
+	python3 -m src.workers.event_consumer
