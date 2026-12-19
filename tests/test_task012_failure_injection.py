@@ -34,6 +34,7 @@ def test_postgres_outage_requires_5xx_and_reports_observed_status(monkeypatch):
     monkeypatch.setattr(failure_injection, "_http_ready", lambda: True)
     monkeypatch.setattr(failure_injection, "Session", lambda: session)
     monkeypatch.setattr(failure_injection, "wait_complete", lambda event_id: SimpleNamespace(status="processed"))
+    monkeypatch.setattr(failure_injection, "producer_headers", lambda *_args, **_kwargs: {"Authorization": "Bearer test"})
 
     result = failure_injection.postgres_outage()
 
@@ -49,6 +50,7 @@ def test_postgres_outage_rejects_non_5xx_status_after_restoring_database(monkeyp
     monkeypatch.setattr(failure_injection, "post_json", lambda *_args, **_kwargs: (429, {}, 1.0))
     monkeypatch.setattr(failure_injection, "wait_for", lambda predicate, **_kwargs: predicate())
     monkeypatch.setattr(failure_injection, "_http_ready", lambda: True)
+    monkeypatch.setattr(failure_injection, "producer_headers", lambda *_args, **_kwargs: {"Authorization": "Bearer test"})
 
     with pytest.raises(RuntimeError, match="expected HTTP 5xx.*HTTP 429"):
         failure_injection.postgres_outage()

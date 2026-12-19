@@ -9,6 +9,7 @@ from src.db.session import get_db
 from src.operators.access import (
     OperatorAccessDenied,
     OperatorContext,
+    RUNTIME_PROTECTED_TABLES,
     UnsafeRuntimeDatabaseRole,
     resolve_operator_context,
 )
@@ -33,13 +34,7 @@ def require_operator_roles(*roles: str) -> Callable:
                 principal=principal,
                 tenant_id=tenant_id,
                 required_roles=allowed,
-                protected_tables=(
-                    "tenant_operator_memberships",
-                    "tenant_operator_role_grants",
-                    "incidents",
-                    "incident_case_links",
-                    "incident_events",
-                ),
+                protected_tables=RUNTIME_PROTECTED_TABLES,
             )
         except OperatorAccessDenied as exc:
             raise HTTPException(

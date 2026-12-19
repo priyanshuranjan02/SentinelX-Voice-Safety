@@ -8,6 +8,7 @@ import threading
 
 from src.db.session import SessionLocal, engine
 from src.core.config import settings
+from src.db.runtime_preflight import preflight_runtime_database
 from src.risk.service import project_pending_batch
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,7 @@ def run_worker(stop_event: threading.Event | None = None, *, session_factory=Ses
 
 
 def main() -> None:
+    preflight_runtime_database()
     logging.basicConfig(level=logging.INFO)
     stop_event = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_args: stop_event.set())

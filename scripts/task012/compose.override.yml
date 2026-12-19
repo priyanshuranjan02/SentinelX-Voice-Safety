@@ -7,42 +7,68 @@ services:
     ports: !override
       - "127.0.0.1:${TASK012_POSTGRES_PORT:-55432}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sentinelx -d sentinelx_test"]
+      test: ["CMD-SHELL", "pg_isready -d sentinelx_test"]
       interval: 5s
       timeout: 3s
       retries: 10
+    volumes:
+      - ./scripts:/sentinelx/scripts:ro
   redis:
     ports: !override
       - "127.0.0.1:${TASK012_REDIS_PORT:-56379}:6379"
   migrate:
-    environment: &task012-app-env
-      APP_ENV: task012
-      DATABASE_URL: postgresql+psycopg://sentinelx:sentinelx@postgres:5432/sentinelx_test
+    environment:
+      APP_ENV: development
+      REQUIRE_SAFE_RUNTIME_ROLE: "true"
+      ALLOW_UNSAFE_RUNTIME_ROLE_FOR_LOCAL_DEVELOPMENT: "false"
+      MIGRATION_DATABASE_URL: ${TASK012_MIGRATION_DATABASE_URL:?Set the generated disposable migrator URL}
+  api:
+    environment: &task012-api-env
+      APP_ENV: development
+      REQUIRE_SAFE_RUNTIME_ROLE: "true"
+      ALLOW_UNSAFE_RUNTIME_ROLE_FOR_LOCAL_DEVELOPMENT: "false"
+      DATABASE_URL: ${TASK012_API_DATABASE_URL:?Set the generated disposable API URL}
       REDIS_URL: redis://redis:6379/15
-      PRODUCER_CREDENTIAL_PEPPER: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      PRODUCER_CREDENTIAL_AUTHENTICATION_ENABLED: "true"
+      PRODUCER_CREDENTIAL_PEPPER: ${TASK012_CREDENTIAL_PEPPER:?Set a generated disposable producer pepper}
+      EVENT_INGEST_IP_REQUESTS_PER_MINUTE: "100000"
+      EVENT_INGEST_CREDENTIAL_REQUESTS_PER_MINUTE: "100000"
       CONSUMER_CLAIM_IDLE_MS: "1000"
       CONSUMER_RECOVERY_INTERVAL_SECONDS: "1"
       OUTBOX_POLL_INTERVAL_SECONDS: "0.1"
-  api:
-    environment: *task012-app-env
     ports: !override
       - "127.0.0.1:${TASK012_API_PORT:-58000}:8000"
   outbox-publisher:
-    environment: *task012-app-env
+    environment: &task012-worker-env
+      APP_ENV: development
+      REQUIRE_SAFE_RUNTIME_ROLE: "true"
+      ALLOW_UNSAFE_RUNTIME_ROLE_FOR_LOCAL_DEVELOPMENT: "false"
+      PRODUCER_CREDENTIAL_AUTHENTICATION_ENABLED: "false"
+      DATABASE_URL: ${TASK012_RUNTIME_DATABASE_URL:?Set the generated disposable runtime URL}
+      REDIS_URL: redis://redis:6379/15
+      EVENT_INGEST_IP_REQUESTS_PER_MINUTE: "100000"
+      EVENT_INGEST_CREDENTIAL_REQUESTS_PER_MINUTE: "100000"
+      CONSUMER_CLAIM_IDLE_MS: "1000"
+      CONSUMER_RECOVERY_INTERVAL_SECONDS: "1"
+      OUTBOX_POLL_INTERVAL_SECONDS: "0.1"
   event-consumer:
-    environment: *task012-app-env
+    environment: *task012-worker-env
   finding-projector:
-    environment: *task012-app-env
+    environment: *task012-worker-env
   risk-projector:
-    environment: *task012-app-env
+    environment: *task012-worker-env
   demo:
     build: .
     command: ["python", "-m", "scripts.task012.e2e_smoke"]
     environment:
       TASK012_API_URL: http://api:8000
-      TASK012_DATABASE_URL: postgresql+psycopg://sentinelx:sentinelx@postgres:5432/sentinelx_test
+      TASK012_EXECUTION_CONTEXT: compose
+      TASK012_DISPOSABLE_TARGET: ${TASK012_DISPOSABLE_TARGET:?Set TASK012_DISPOSABLE_TARGET=sentinelx_test after verifying the disposable project}
+      TASK012_DATABASE_URL: ${TASK012_RUNTIME_DATABASE_URL:?Set the generated disposable runtime URL}
+      TASK012_CREDENTIAL_ISSUER_DATABASE_URL: ${TASK012_CREDENTIAL_ISSUER_DATABASE_URL:?Set the generated disposable issuer URL}
+      TASK012_POLICY_ADMIN_DATABASE_URL: ${TASK012_POLICY_ADMIN_DATABASE_URL:?Set the generated disposable policy-admin URL}
       TASK012_REDIS_URL: redis://redis:6379/15
-      TASK012_CREDENTIAL_PEPPER: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      TASK012_CREDENTIAL_PEPPER: ${TASK012_CREDENTIAL_PEPPER:?Set a generated disposable producer pepper}
     depends_on:
       api:
         condition: service_healthy

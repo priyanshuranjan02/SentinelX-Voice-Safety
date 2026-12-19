@@ -74,10 +74,16 @@ def create_incident(
             raise IncidentConflict("Idempotency-Key was already used with different content")
         return existing, False
 
+    # Serialize competing incident creation for a case without requiring UPDATE
+    # privilege on the finding projection table merely to take a row lock.
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"incident-case:{context.tenant_id}:{case_id}"},
+    )
     finding_case = db.scalar(select(FindingCase).where(
         FindingCase.tenant_id == context.tenant_id,
         FindingCase.id == case_id,
-    ).with_for_update())
+    ))
     if finding_case is None:
         raise IncidentNotFound("Finding case not found")
     incident = Incident(

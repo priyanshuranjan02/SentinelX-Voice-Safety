@@ -304,9 +304,6 @@ def project_finding_job(db: Session, job: FindingGenerationJob) -> str:
         .returning(FindingOccurrence.occurrence_id)
     )
     if inserted_occurrence is None:
-        if case_created:
-            db.delete(case)
-            db.flush()
         job.status = "completed"
         job.processed_at = datetime.now(timezone.utc)
         job.last_error_code = None

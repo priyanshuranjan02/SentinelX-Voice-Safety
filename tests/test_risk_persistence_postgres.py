@@ -1,11 +1,12 @@
 """Live PostgreSQL risk-model, tenant, immutability, and worker tests."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 import os
+import time
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from test_finding_persistence_postgres import isolated_database, _add_evaluation
@@ -208,14 +209,15 @@ def test_revocation_blocks_pinned_job_and_explicit_requeue_is_new_versioned_work
         )).last_error_code == "model_revoked"
 
 
-def test_worker_scoring_and_revocation_serialize_on_model_row(risk_sessions, monkeypatch):
+def test_worker_scoring_and_revocation_serialize_on_model_identity_lock(risk_sessions, monkeypatch):
     _select_model(monkeypatch)
     with risk_sessions.begin() as db:
         _register_model(db)
     occurrence = _create_occurrence(risk_sessions, event_id="risk-revocation-race")
     worker_scored = Barrier(2)
     allow_worker_commit = Barrier(2)
-    revoker_started = Barrier(2)
+    revoker_started = Event()
+    revoker_pid: dict[str, int] = {}
 
     def worker_transaction():
         with risk_sessions.begin() as db:
@@ -231,8 +233,9 @@ def test_worker_scoring_and_revocation_serialize_on_model_row(risk_sessions, mon
 
     def revoke_after_worker_has_written():
         worker_scored.wait(timeout=10)
-        revoker_started.wait(timeout=10)
         with risk_sessions.begin() as db:
+            revoker_pid["pid"] = db.scalar(select(func.pg_backend_pid()))
+            revoker_started.set()
             return record_model_event(
                 db, model_scope="platform", model_scope_id="platform", model_id=MODEL_ID,
                 model_version=1, event_type="revoked", actor_id="test-operator",
@@ -242,7 +245,20 @@ def test_worker_scoring_and_revocation_serialize_on_model_row(risk_sessions, mon
     with ThreadPoolExecutor(max_workers=2) as executor:
         worker_future = executor.submit(worker_transaction)
         revoker_future = executor.submit(revoke_after_worker_has_written)
-        revoker_started.wait(timeout=10)
+        assert revoker_started.wait(timeout=10)
+        deadline = time.monotonic() + 5
+        observed_advisory_wait = False
+        while time.monotonic() < deadline:
+            with risk_sessions.begin() as observer:
+                wait = observer.execute(
+                    text("SELECT wait_event_type, query FROM pg_stat_activity WHERE pid=:pid"),
+                    {"pid": revoker_pid["pid"]},
+                ).one_or_none()
+            if wait and wait.wait_event_type == "Lock" and "pg_advisory_xact_lock" in wait.query:
+                observed_advisory_wait = True
+                break
+            time.sleep(0.01)
+        assert observed_advisory_wait, "risk administrator did not wait on worker's model advisory lock"
         allow_worker_commit.wait(timeout=10)
         assert worker_future.result(timeout=10) == "completed"
         assert revoker_future.result(timeout=10).event_type == "revoked"
@@ -250,6 +266,89 @@ def test_worker_scoring_and_revocation_serialize_on_model_row(risk_sessions, mon
         assert db.scalar(select(func.count()).select_from(RiskScoreSnapshot).where(
             RiskScoreSnapshot.occurrence_id == occurrence.occurrence_id
         )) == 1
+
+
+def test_model_review_requeue_serializes_with_revocation(risk_sessions, monkeypatch):
+    """Requeue pins approval under the same identity lock as lifecycle writes."""
+    model_id = "risk-requeue-revocation-race"
+    _select_model(monkeypatch, model_id=model_id)
+    with risk_sessions.begin() as db:
+        _register_model(db, model_id=model_id, approve=False)
+    occurrence = _create_occurrence(risk_sessions, event_id="risk-requeue-revocation-race")
+    with risk_sessions.begin() as db:
+        job = db.scalar(select(RiskGenerationJob).where(
+            RiskGenerationJob.occurrence_id == occurrence.occurrence_id
+        ))
+        assert job.status == "mapping_review"
+        approved = record_model_event(
+            db, model_scope="platform", model_scope_id="platform", model_id=model_id,
+            model_version=1, event_type="approved", actor_id="test-operator",
+            approval_reference="approval before concurrent revoke",
+        )
+        job_id = job.id
+
+    lock_acquired, allow_requeue_commit, revoker_started = Event(), Event(), Event()
+    revoker_pid: dict[str, int] = {}
+
+    def requeue_with_held_model_lock():
+        with risk_sessions.begin() as db:
+            job = db.scalar(select(RiskGenerationJob).where(
+                RiskGenerationJob.id == job_id
+            ).with_for_update())
+            from src.risk.locking import lock_risk_model_identity
+
+            lock_risk_model_identity(db, "platform", "platform", model_id, 1)
+            lock_acquired.set()
+            if not allow_requeue_commit.wait(timeout=10):
+                raise TimeoutError("test did not release the requeue transaction")
+            new_job = requeue_model_review_job(db, job.id)
+            return new_job.id
+
+    def revoke_model():
+        if not lock_acquired.wait(timeout=10):
+            raise TimeoutError("requeue did not acquire the model lifecycle lock")
+        with risk_sessions.begin() as db:
+            revoker_pid["pid"] = db.scalar(select(func.pg_backend_pid()))
+            revoker_started.set()
+            return record_model_event(
+                db, model_scope="platform", model_scope_id="platform", model_id=model_id,
+                model_version=1, event_type="revoked", actor_id="test-operator",
+                approval_reference="concurrent revocation",
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        requeue_future = executor.submit(requeue_with_held_model_lock)
+        revoke_future = executor.submit(revoke_model)
+        assert revoker_started.wait(timeout=10)
+        deadline = time.monotonic() + 5
+        observed_advisory_wait = False
+        while time.monotonic() < deadline:
+            with risk_sessions() as observer:
+                wait = observer.execute(
+                    text("SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid=:pid"),
+                    {"pid": revoker_pid["pid"]},
+                ).one_or_none()
+            if wait and wait.wait_event_type == "Lock" and wait.wait_event == "advisory":
+                observed_advisory_wait = True
+                break
+            time.sleep(0.01)
+        assert observed_advisory_wait, "revocation did not wait for the requeue model lock"
+        allow_requeue_commit.set()
+        new_job_id = requeue_future.result(timeout=10)
+        assert revoke_future.result(timeout=10).event_type == "revoked"
+
+    assert new_job_id != job_id
+    assert project_pending_batch(session_factory=risk_sessions, batch_size=10) == (1, 0)
+    with risk_sessions() as db:
+        old_job = db.get(RiskGenerationJob, job_id)
+        new_job = db.get(RiskGenerationJob, new_job_id)
+        assert old_job.status == "mapping_review"
+        assert new_job.approval_event_id == approved.id
+        assert new_job.status == "mapping_review"
+        assert new_job.last_error_code == "model_revoked"
+        assert db.scalar(select(func.count()).select_from(RiskScoreSnapshot).where(
+            RiskScoreSnapshot.occurrence_id == occurrence.occurrence_id
+        )) == 0
 
 
 def test_unscored_snapshot_is_persisted_idempotently_for_known_model(risk_sessions, monkeypatch):

@@ -12,9 +12,11 @@ from alembic.config import Config  # noqa: E402
 from sqlalchemy import create_engine, inspect, text  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
 from src.core.config import settings  # noqa: E402
+from src.db.migration_engine import create_migration_engine, MIGRATOR_ROLE  # noqa: E402
 from postgres_test_support import install_test_search_path, validate_test_database_url  # noqa: E402
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
+ALEMBIC_HEAD = "0014_operator_sessions"
 ALLOW_NONDISPOSABLE_TEST_DATABASE = os.getenv("ALLOW_NONDISPOSABLE_TEST_DATABASE") == "1"
 pytestmark = pytest.mark.skipif(
     not TEST_DATABASE_URL,
@@ -31,18 +33,26 @@ def legacy_database():
         required_database="sentinelx_test",
     )
     admin_engine = create_engine(database_url)
+    migration_engine = None
     schema = f"sentinelx_migrate_{uuid.uuid4().hex}"
     schema_created = False
-    test_engine = None
+
     try:
         with admin_engine.begin() as admin_connection:
             admin_connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            admin_connection.execute(
+                text(f'ALTER SCHEMA "{schema}" OWNER TO "{MIGRATOR_ROLE}"')
+            )
         schema_created = True
-        test_engine = create_engine(database_url)
-        install_test_search_path(test_engine, schema)
-        with test_engine.connect() as connection:
+
+        migration_engine = create_migration_engine()
+        install_test_search_path(migration_engine, schema)
+
+        with migration_engine.connect() as connection:
+            assert connection.scalar(text("SELECT current_user")) == MIGRATOR_ROLE
             assert connection.scalar(text("SELECT current_schema()")) == schema
             connection.commit()
+
             connection.execute(
                 text(
                     "CREATE TABLE voice_events ("
@@ -62,13 +72,17 @@ def legacy_database():
                 )
             )
             connection.commit()
+
             yield connection, schema
+
     finally:
-        if test_engine is not None:
-            test_engine.dispose()
+        if migration_engine is not None:
+            migration_engine.dispose()
+
         if schema_created:
             with admin_engine.begin() as admin_connection:
                 admin_connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
         admin_engine.dispose()
 
 
@@ -386,7 +400,7 @@ def test_fresh_database_migration_creates_required_tables(legacy_database):
     assert connection.execute(text("SELECT outcome FROM evaluation_runs WHERE event_id='receipt-event'")).scalar_one() == "inconclusive"
     with pytest.raises(RuntimeError, match="forward-only"):
         run_downgrade(connection, schema, "0002_event_conversation_v1")
-    assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_incident_persistence"
+    assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == ALEMBIC_HEAD
 
 
 def test_policy_registry_migration_preserves_populated_event_data(legacy_database):
@@ -491,7 +505,7 @@ def test_structured_facts_migration_is_append_only(legacy_database):
                                {"id": "pc_" + "c" * 32}).scalar_one() == 1
     with pytest.raises(RuntimeError, match="forward-only"):
         run_downgrade(connection, schema, "0005_consumer_history_hardening")
-    assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_incident_persistence"
+    assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == ALEMBIC_HEAD
 
 
 def test_fact_replay_migration_creates_immutable_idempotency_history(legacy_database):
@@ -580,3 +594,86 @@ def test_fact_replay_migration_creates_immutable_idempotency_history(legacy_data
     ).scalar_one() == 1
     with pytest.raises(RuntimeError, match="forward-only"):
         run_downgrade(connection, schema, "0007_producer_authentication")
+
+
+def test_alembic_runs_as_non_superuser_migration_role_in_isolated_schema():
+    database_url = validate_test_database_url(
+        TEST_DATABASE_URL,
+        settings.database_url,
+        allow_nondisposable=ALLOW_NONDISPOSABLE_TEST_DATABASE,
+        required_database="sentinelx_test",
+    )
+
+    admin_engine = create_engine(database_url)
+    migration_engine = None
+    schema = f"sentinelx_role_migrate_{uuid.uuid4().hex}"
+    schema_created = False
+
+    try:
+        with admin_engine.begin() as admin:
+            admin.execute(text(f'CREATE SCHEMA "{schema}"'))
+            admin.execute(
+                text(f'ALTER SCHEMA "{schema}" OWNER TO "{MIGRATOR_ROLE}"')
+            )
+        schema_created = True
+
+        migration_engine = create_migration_engine()
+        install_test_search_path(migration_engine, schema)
+
+        with migration_engine.connect() as connection:
+            assert connection.scalar(text("SELECT current_user")) == MIGRATOR_ROLE
+            assert connection.scalar(
+                text(
+                    "SELECT rolsuper OR rolbypassrls "
+                    "FROM pg_roles WHERE rolname = current_user"
+                )
+            ) is False
+
+            config = Config("alembic.ini")
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+
+            assert connection.scalar(text("SELECT current_user")) == MIGRATOR_ROLE
+            assert connection.scalar(
+                text("SELECT version_num FROM alembic_version")
+            ) == ALEMBIC_HEAD
+
+            table_owner = connection.scalar(
+                text(
+                    "SELECT pg_get_userbyid(relowner) "
+                    "FROM pg_class "
+                    "WHERE oid = to_regclass('operator_identities')"
+                )
+            )
+            assert table_owner == MIGRATOR_ROLE
+            connection.commit()
+
+    finally:
+        if migration_engine is not None:
+            migration_engine.dispose()
+
+        if schema_created:
+            with admin_engine.begin() as admin:
+                admin.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+
+        admin_engine.dispose()
+
+def test_operator_access_event_update_guard_migration_downgrades_and_reapplies(legacy_database):
+    connection, schema = legacy_database
+    run_upgrade(connection, schema, "head")
+
+    def trigger_exists():
+        return connection.scalar(text(
+            "SELECT EXISTS (SELECT 1 FROM pg_trigger AS trigger_row "
+            "JOIN pg_class AS relation ON relation.oid=trigger_row.tgrelid "
+            "JOIN pg_namespace AS namespace ON namespace.oid=relation.relnamespace "
+            "WHERE namespace.nspname=:schema AND relation.relname='operator_access_events' "
+            "AND trigger_row.tgname='trg_operator_access_events_no_update' "
+            "AND NOT trigger_row.tgisinternal)"
+        ), {"schema": schema})
+
+    assert trigger_exists() is True
+    run_downgrade(connection, schema, "0012_incident_persistence")
+    assert trigger_exists() is False
+    run_upgrade(connection, schema, "head")
+    assert trigger_exists() is True

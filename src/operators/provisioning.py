@@ -32,6 +32,15 @@ def _set_tenant_context(db: Session, tenant_id: str) -> str:
     return tenant_id
 
 
+def lock_operator_identity(db: Session, issuer: str, subject: str) -> None:
+    """Serialize identity lifecycle reads/writes without UPDATE rights on identities."""
+    identity_lock_key = f"{len(issuer)}:{issuer}{len(subject)}:{subject}"
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:identity_key, 0))"),
+        {"identity_key": identity_lock_key},
+    )
+
+
 def provision_operator_membership(
     db: Session,
     *,
@@ -56,6 +65,11 @@ def provision_operator_membership(
     if not requested_roles or requested_roles - ALLOWED_ROLES:
         raise ValueError("roles must be a nonempty set of supported operator roles")
 
+    # Serialize creation/lookup for this provider identity without requiring
+    # UPDATE privileges on the immutable operator_identities table. Length
+    # prefixes make the two-part key unambiguous; hash collisions only serialize
+    # otherwise unrelated identities and cannot merge their database rows.
+    lock_operator_identity(db, issuer, subject)
     db.execute(
         pg_insert(OperatorIdentity).values(
             operator_id=uuid4(), issuer=issuer, subject=subject, is_active=True,
@@ -65,7 +79,7 @@ def provision_operator_membership(
         select(OperatorIdentity).where(
             OperatorIdentity.issuer == issuer,
             OperatorIdentity.subject == subject,
-        ).with_for_update()
+        )
     )
     if identity is None or not identity.is_active or identity.revoked_at is not None:
         raise ValueError("operator identity is revoked or unavailable; create a new approved identity")

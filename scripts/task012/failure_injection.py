@@ -13,7 +13,11 @@ from sqlalchemy import func, select
 
 from scripts.task012.common import (
     API_URL, Session, close_clients, database_snapshot, event_payload, post_json,
-    redis_client, wait_for,
+    producer_headers, redis_client, wait_for,
+)
+from scripts.task012.safety import (
+    validate_task012_compose_config,
+    validate_task012_run_configuration,
 )
 from src.db.models import (
     ConsumerDeadLetter, ConversationEvaluationReplay, EvaluationRun,
@@ -36,20 +40,23 @@ def compose(*args: str) -> str:
 def preflight() -> None:
     if not PROJECT.startswith("sentinelx-task012"):
         raise RuntimeError("refusing failure injection outside the dedicated Task 012 Compose project")
-    config = json.loads(compose("config", "--format", "json"))
-    dbname = config["services"]["postgres"]["environment"]["POSTGRES_DB"]
-    migrate_url = config["services"]["migrate"]["environment"]["DATABASE_URL"]
-    if dbname != "sentinelx_test" or "/sentinelx_test" not in migrate_url:
-        raise RuntimeError("safety preflight failed: Compose migration target must be sentinelx_test")
+    validate_task012_run_configuration(API_URL, os.getenv("TASK012_REDIS_URL", "redis://localhost:56379/15"))
+    try:
+        config = json.loads(compose("config", "--format", "json"))
+        validate_task012_compose_config(config)
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        raise RuntimeError("Task 012 safety preflight rejected the configured Compose targets") from None
 
 
 def submit(label: str) -> str:
     event_id = f"t012fail-{label}-{uuid.uuid4().hex[:12]}"
+    tenant_id = f"{event_id}-tenant"
     payload = event_payload(
-        event_id, f"{event_id}-tenant", f"{event_id}-conversation", 1,
+        event_id, tenant_id, f"{event_id}-conversation", 1,
         "controlled failure injection event",
     )
-    status, body, _ = post_json("/api/v1/events", payload, timeout=8)
+    headers = producer_headers(tenant_id, "task012-agent")
+    status, body, _ = post_json("/api/v1/events", payload, headers=headers, timeout=8)
     if status != 202:
         raise RuntimeError(f"event submission failed: HTTP {status}, {body}")
     return event_id
@@ -72,8 +79,14 @@ def wait_complete(event_id: str):
 
 
 def redis_outage() -> dict:
-    compose("stop", "redis")
+    # Ingestion intentionally fails closed when Redis-backed abuse control is
+    # unavailable. Accept the event first, then isolate the publisher outage.
+    compose("stop", "outbox-publisher")
     event_id = submit("redis-down")
+    wait_for(lambda: outbox_status(event_id) == "pending", timeout=15,
+             description="outbox pending while publisher is stopped")
+    compose("stop", "redis")
+    compose("start", "outbox-publisher")
     wait_for(lambda: outbox_status(event_id) in ("pending", "claimed"), timeout=15,
              description="outbox retained while Redis is unavailable")
     pending_state = outbox_status(event_id)
@@ -87,9 +100,11 @@ def redis_outage() -> dict:
 def postgres_outage() -> dict:
     compose("stop", "postgres")
     event_id = f"t012fail-postgres-{uuid.uuid4().hex[:12]}"
-    payload = event_payload(event_id, f"{event_id}-tenant", f"{event_id}-conversation", 1,
+    tenant_id = f"{event_id}-tenant"
+    payload = event_payload(event_id, tenant_id, f"{event_id}-conversation", 1,
                             "database outage event")
-    status, _body, _latency = post_json("/api/v1/events", payload, timeout=8)
+    headers = producer_headers(tenant_id, "task012-agent")
+    status, _body, _latency = post_json("/api/v1/events", payload, headers=headers, timeout=8)
     compose("start", "postgres")
     wait_for(lambda: _http_ready(), timeout=90, description="API and PostgreSQL restored")
     if not 500 <= status < 600:
@@ -98,7 +113,7 @@ def postgres_outage() -> dict:
         )
     with Session() as db:
         assert db.scalar(select(func.count()).select_from(VoiceEvent).where(VoiceEvent.event_id == event_id)) == 0
-    retry_status, retry_body, _ = post_json("/api/v1/events", payload, timeout=8)
+    retry_status, retry_body, _ = post_json("/api/v1/events", payload, headers=headers, timeout=8)
     if retry_status != 202:
         raise RuntimeError(f"retry after PostgreSQL recovery failed: {retry_status} {retry_body}")
     wait_complete(event_id)

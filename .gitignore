@@ -11,3 +11,5 @@ build/
 *.py[cod]
 .DS_Store
 .sf/
+frontend/dist/
+*.tsbuildinfo

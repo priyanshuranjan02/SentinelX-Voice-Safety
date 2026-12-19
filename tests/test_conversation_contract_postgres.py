@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from src.core.config import settings
 from src.db.base import Base
-from src.api.routes.events import ingest_event
+from src.api.routes.events import _persist_event
 from src.db.models import Conversation, OutboxRecord, VoiceEvent
 from src.schemas.events import VoiceEventIn
 from postgres_test_support import install_test_search_path, validate_test_database_url
@@ -79,7 +79,7 @@ def payload(sequence_no, event_id=None, *, conversation_id="conversation-contrac
 
 def ingest(sessions, event):
     with sessions() as db:
-        return ingest_event(event, db)
+        return _persist_event(event, db)
 
 
 def concurrent_ingest(sessions, events):

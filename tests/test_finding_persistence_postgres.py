@@ -15,6 +15,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.engine import make_url
 
 from postgres_test_support import install_test_search_path, validate_test_database_url
 from src.core.config import settings
@@ -42,14 +43,62 @@ from src.policies.templates import policy_templates
 from src.schemas.events import make_evidence_reference
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
+MIGRATION_DATABASE_URL = os.getenv("MIGRATION_DATABASE_URL")
+TEST_RUNTIME_DATABASE_URL = os.getenv("TEST_RUNTIME_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
-    not TEST_DATABASE_URL,
-    reason="requires TEST_DATABASE_URL targeting disposable sentinelx_test",
+    not TEST_DATABASE_URL or not MIGRATION_DATABASE_URL,
+    reason=(
+        "requires TEST_DATABASE_URL and MIGRATION_DATABASE_URL using "
+        "sentinelx_migrator, targeting disposable sentinelx_test"
+    ),
 )
 NOW = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
 TENANT = "finding-tenant"
 CONVERSATION = "finding-conversation"
 POLICY_ID = "finding-policy"
+
+
+def _upgrade_in_schema(admin_engine, schema, target_revision):
+    migration_url = validate_test_database_url(
+        MIGRATION_DATABASE_URL, settings.database_url, required_database="sentinelx_test"
+    )
+    if make_url(migration_url).username != "sentinelx_migrator":
+        pytest.fail("MIGRATION_DATABASE_URL must use sentinelx_migrator")
+
+    migration_engine = create_engine(
+        migration_url,
+        connect_args={
+            "connect_timeout": 5,
+            "options": (
+                f"-c search_path={schema} "
+                "-c statement_timeout=20000 -c lock_timeout=5000"
+            ),
+        },
+    )
+    try:
+        install_test_search_path(migration_engine, schema)
+        with admin_engine.begin() as admin_connection:
+            admin_connection.execute(
+                text(f'GRANT USAGE, CREATE ON SCHEMA "{schema}" TO sentinelx_migrator')
+            )
+        try:
+            with migration_engine.connect() as migration_connection:
+                assert migration_connection.scalar(text("SELECT current_user")) == "sentinelx_migrator"
+                assert migration_connection.scalar(text("SELECT current_schema()")) == schema
+                # Finish the identity/schema-read transaction before Alembic
+                # takes ownership of the migration transaction.
+                migration_connection.commit()
+                cfg = Config("alembic.ini")
+                cfg.attributes["connection"] = migration_connection
+                command.upgrade(cfg, target_revision)
+                migration_connection.commit()
+        finally:
+            with admin_engine.begin() as admin_connection:
+                admin_connection.execute(
+                    text(f'REVOKE CREATE ON SCHEMA "{schema}" FROM sentinelx_migrator')
+                )
+    finally:
+        migration_engine.dispose()
 
 
 @contextmanager
@@ -75,13 +124,8 @@ def isolated_database(target_revision="head"):
             },
         )
         install_test_search_path(engine, schema)
-        with engine.connect() as connection:
-            assert connection.scalar(text("SELECT current_schema()")) == schema
-            cfg = Config("alembic.ini")
-            cfg.attributes["connection"] = connection
-            command.upgrade(cfg, target_revision)
-            connection.commit()
-        yield sessionmaker(bind=engine, expire_on_commit=False), engine, schema
+        _upgrade_in_schema(admin, schema, target_revision)
+        yield sessionmaker(bind=engine, expire_on_commit=False), engine, schema, admin
     finally:
         if engine is not None:
             engine.dispose()
@@ -93,8 +137,8 @@ def isolated_database(target_revision="head"):
 
 @pytest.fixture
 def finding_sessions():
-    with isolated_database() as state:
-        yield state[0]
+    with isolated_database() as (sessions, _engine, _schema, _admin_engine):
+        yield sessions
 
 
 def _ensure_conversation(db):
@@ -434,6 +478,77 @@ def test_concurrent_duplicate_source_projection_is_idempotent(finding_sessions):
         )) == 1
 
 
+def test_runtime_role_duplicate_projection_needs_no_finding_case_delete(monkeypatch):
+    """Admin prepares an isolated schema; runtime projects without DELETE or DDL."""
+    if not TEST_RUNTIME_DATABASE_URL:
+        pytest.skip("requires TEST_RUNTIME_DATABASE_URL using sentinelx_runtime on sentinelx_test")
+    monkeypatch.setattr(settings, "risk_model_id", None)
+    with isolated_database() as (admin_sessions, _engine, schema, admin_engine):
+        runtime_url = validate_test_database_url(
+            TEST_RUNTIME_DATABASE_URL, settings.database_url, required_database="sentinelx_test"
+        )
+        if make_url(runtime_url).username != "sentinelx_runtime":
+            pytest.fail("TEST_RUNTIME_DATABASE_URL must use sentinelx_runtime")
+        quoted_schema = f'"{schema}"'
+        runtime_engine = create_engine(
+            runtime_url,
+            connect_args={
+                "connect_timeout": 5,
+                "options": f"-c search_path={schema} -c statement_timeout=20000 -c lock_timeout=5000",
+            },
+        )
+        install_test_search_path(runtime_engine, schema)
+        runtime_sessions = sessionmaker(bind=runtime_engine, expire_on_commit=False)
+        try:
+            with admin_engine.begin() as connection:
+                connection.execute(text(f"GRANT USAGE ON SCHEMA {quoted_schema} TO sentinelx_runtime"))
+                for table, privileges in (
+                    ("voice_events", "SELECT"), ("policy_versions", "SELECT"),
+                    ("evaluation_runs", "SELECT"),
+                    ("finding_generation_jobs", "SELECT, UPDATE"),
+                    ("finding_cases", "SELECT, INSERT, UPDATE"),
+                    ("finding_occurrences", "SELECT, INSERT"),
+                    ("finding_case_events", "SELECT, INSERT"),
+                ):
+                    connection.execute(text(
+                        f"GRANT {privileges} ON TABLE {quoted_schema}.{table} TO sentinelx_runtime"
+                    ))
+                connection.execute(text(
+                    f"GRANT USAGE ON SEQUENCE {quoted_schema}.finding_cases_id_seq, "
+                    f"{quoted_schema}.finding_case_events_id_seq TO sentinelx_runtime"
+                ))
+
+            with admin_sessions.begin() as db:
+                row = _add_evaluation(db, event_id=f"runtime-duplicate-{uuid.uuid4().hex}", sequence_no=1)
+                job_id = db.scalar(select(FindingGenerationJob.id).where(
+                    FindingGenerationJob.evaluation_run_id == row.id
+                ))
+
+            with runtime_sessions() as db:
+                has_delete = db.scalar(text(
+                    "SELECT has_table_privilege(current_user, :relation, 'DELETE')"
+                ), {"relation": f"{schema}.finding_cases"})
+                can_create = db.scalar(text(
+                    "SELECT has_schema_privilege(current_user, :schema, 'CREATE')"
+                ), {"schema": schema})
+                assert has_delete is False
+                assert can_create is False
+
+            with runtime_sessions.begin() as db:
+                job = db.get(FindingGenerationJob, job_id)
+                assert project_finding_job(db, job) == "created"
+            with runtime_sessions.begin() as db:
+                job = db.get(FindingGenerationJob, job_id)
+                assert project_finding_job(db, job) == "duplicate"
+
+            with admin_sessions() as db:
+                assert db.scalar(select(func.count()).select_from(FindingCase)) == 1
+                assert db.scalar(select(FindingCase.occurrence_count)) == 1
+                assert db.scalar(select(func.count()).select_from(FindingOccurrence)) == 1
+        finally:
+            runtime_engine.dispose()
+
+
 def test_skip_locked_projects_an_unlocked_job(finding_sessions):
     with finding_sessions.begin() as db:
         _ensure_conversation(db)
@@ -639,7 +754,9 @@ def test_projection_transaction_rollback_keeps_job_pending(finding_sessions):
 
 
 def test_migration_backfills_populated_evaluation_and_replay_sources():
-    with isolated_database("0008_fact_evaluation_replay") as (sessions, engine, schema):
+    with isolated_database("0008_fact_evaluation_replay") as (
+        sessions, _engine, schema, admin_engine,
+    ):
         with sessions.begin() as db:
             _ensure_conversation(db)
             _ensure_policy(db)
@@ -649,12 +766,7 @@ def test_migration_backfills_populated_evaluation_and_replay_sources():
                 db, replay_id=hashlib.sha256(b"pre-replay").hexdigest(),
                 event_id="pre-migration-boundary", queue=False,
             )
-        with engine.connect() as connection:
-            assert connection.scalar(text("SELECT current_schema()")) == schema
-            cfg = Config("alembic.ini")
-            cfg.attributes["connection"] = connection
-            command.upgrade(cfg, "head")
-            connection.commit()
+        _upgrade_in_schema(admin_engine, schema, "head")
         with sessions() as db:
             assert db.scalar(select(func.count()).select_from(EvaluationRun)) == 1
             assert db.scalar(select(func.count()).select_from(ConversationEvaluationReplay)) == 1

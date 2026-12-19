@@ -159,11 +159,11 @@ def test_redis_unavailable_stops_batch_and_releases_all_remaining(monkeypatch, f
     xadd_calls = 0
 
     class BrokenRedis:
-        def xadd(self, _stream, _message, **_kwargs):
+        def eval(self, _script, _key_count, _stream, _index, event_id, _payload):
             nonlocal xadd_calls
             current = xadd_calls
             xadd_calls += 1
-            operations.append("xadd")
+            operations.append(f"xadd-{event_id}")
             if current == failure_index:
                 raise publisher.RedisConnectionError("redis unavailable")
         def close(self):
@@ -181,7 +181,7 @@ def test_redis_unavailable_stops_batch_and_releases_all_remaining(monkeypatch, f
     )
     with pytest.raises(publisher.RedisUnavailable):
         publisher.publish_pending_batch(redis_client=BrokenRedis())
-    assert operations.count("xadd") == failure_index + 1
+    assert sum(operation.startswith("xadd-") for operation in operations) == failure_index + 1
     assert not any(op.startswith("ack-") and int(op.split("-")[1]) >= failure_index for op in operations)
     assert released[0][0] == [(i, f"token-{i}") for i in range(failure_index, 4)]
     assert released[0][2]["count_failure"] is False
@@ -192,7 +192,7 @@ def test_acknowledgement_failure_releases_current_and_unprocessed_claims(monkeyp
     released = []
 
     class RedisOK:
-        def xadd(self, *_args, **_kwargs):
+        def eval(self, *_args, **_kwargs):
             pass
         def close(self):
             pass
@@ -211,8 +211,8 @@ def test_publish_before_ack_crash_can_republish(monkeypatch):
     published = []
 
     class RecordingRedis:
-        def xadd(self, _stream, message, **_kwargs):
-            published.append(message)
+        def eval(self, _script, _key_count, _stream, _index, event_id, payload):
+            published.append({"event_id": event_id, "payload": payload})
         def close(self):
             pass
 
@@ -229,8 +229,8 @@ def test_stale_ack_stops_batch_without_releasing_stale_current_claim(monkeypatch
     published, released = [], []
 
     class RecordingRedis:
-        def xadd(self, _stream, message, **_kwargs):
-            published.append(message["event_id"])
+        def eval(self, _script, _key_count, _stream, _index, event_id, _payload):
+            published.append(event_id)
         def close(self):
             pass
 
@@ -295,6 +295,7 @@ def test_poller_reuses_and_closes_redis_client_and_stops_claiming(monkeypatch):
 
     client = Client()
     monkeypatch.setattr(publisher, "make_redis_client", lambda: client)
+    monkeypatch.setattr(publisher, "preflight_runtime_database", lambda: None)
     monkeypatch.setattr(publisher, "engine", type("Engine", (), {"dispose": lambda self: None})())
     monkeypatch.setattr(publisher.settings, "outbox_poll_interval_seconds", 0.01)
 
@@ -312,7 +313,7 @@ def test_poller_reuses_and_closes_redis_client_and_stops_claiming(monkeypatch):
 
 def test_empty_batch_does_not_call_redis(monkeypatch):
     class NoRedis:
-        def xadd(self, *_args, **_kwargs):
+        def eval(self, *_args, **_kwargs):
             raise AssertionError("must not publish without claims")
 
     monkeypatch.setattr(publisher, "claim_pending_batch", lambda _n: [])
@@ -324,6 +325,7 @@ def test_shutdown_prevents_claiming_and_closes_resources(monkeypatch):
     event.set()
     client = type("Client", (), {"closed": False, "close": lambda self: setattr(self, "closed", True)})()
     monkeypatch.setattr(publisher, "make_redis_client", lambda: client)
+    monkeypatch.setattr(publisher, "preflight_runtime_database", lambda: None)
     monkeypatch.setattr(publisher, "engine", type("Engine", (), {"dispose": lambda self: None})())
     monkeypatch.setattr(
         publisher,
@@ -357,10 +359,10 @@ def test_record_serialization_failure_spends_retry_without_stalling_newer_events
     claims[0] = (1, "bad", "t1", {"bad": object()})
 
     class SelectiveRedis:
-        def xadd(self, _stream, message, **_kwargs):
-            if message["event_id"] == "bad":
+        def eval(self, _script, _key_count, _stream, _index, event_id, _payload):
+            if event_id == "bad":
                 raise ResponseError("ERR invalid event payload")
-            published.append(message["event_id"])
+            published.append(event_id)
         def close(self):
             pass
 
@@ -378,7 +380,7 @@ def test_redis_response_error_is_infrastructure_failure(monkeypatch):
     released = []
 
     class RedisReject:
-        def xadd(self, *_args, **_kwargs):
+        def eval(self, *_args, **_kwargs):
             raise ResponseError("WRONGTYPE operation against a key holding the wrong kind of value")
         def close(self):
             pass
@@ -401,7 +403,7 @@ def test_slow_redis_operation_has_live_claim_renewed_before_publish(monkeypatch)
     claim = (1, "evt-1", "token", {"event_id": "evt-1"})
 
     class SlowRedis:
-        def xadd(self, *_args, **_kwargs):
+        def eval(self, *_args, **_kwargs):
             timeline.append("xadd-start")
             time.sleep(0.02)
             timeline.append("xadd-finish")
@@ -413,3 +415,27 @@ def test_slow_redis_operation_has_live_claim_renewed_before_publish(monkeypatch)
     monkeypatch.setattr(publisher, "acknowledge_claim", lambda *_args: True)
     assert publisher.publish_pending_batch(redis_client=SlowRedis()) == 1
     assert timeline[0] == "renew" and timeline[1:] == ["xadd-start", "xadd-finish"]
+
+
+def test_publish_script_uses_stable_identity_and_never_trims_stream():
+    script = publisher.ENSURE_EVENT_SCRIPT
+    assert "HGET" in script and "HSET" in script
+    assert "XRANGE" in script and "event_id" in script
+    assert "XADD" in script
+    assert "MAXLEN" not in script
+
+
+def test_publisher_sends_atomic_reconciliation_script_without_trim_options(monkeypatch):
+    calls = []
+
+    class RedisCapture:
+        def eval(self, *args):
+            calls.append(args)
+            return b"1-0"
+
+    monkeypatch.setattr(publisher.settings, "redis_stream_key", "test:stream")
+    assert publisher.ensure_event_published(RedisCapture(), "evt-1", {"text": "safe"}) == "1-0"
+    assert calls[0][0] == publisher.ENSURE_EVENT_SCRIPT
+    assert calls[0][1:4] == (2, "test:stream", "test:stream:event-index")
+    assert calls[0][4] == "evt-1"
+    assert "MAXLEN" not in calls[0][0]

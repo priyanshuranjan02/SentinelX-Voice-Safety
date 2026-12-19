@@ -19,6 +19,7 @@ from src.db.models import (
     RiskScoreSnapshot,
 )
 from src.risk.scoring import aggregate_case, canonical_fingerprint, score_occurrence_inputs, validate_model_definition
+from src.risk.locking import lock_risk_model_identity
 
 MAX_RISK_ATTEMPTS = settings.risk_generation_max_attempts
 
@@ -48,21 +49,23 @@ def record_model_event(
     db: Session, *, model_scope: str, model_scope_id: str, model_id: str, model_version: int,
     event_type: str, actor_id: str, approval_reference: str,
 ) -> RiskModelApprovalEvent:
-    """Append lifecycle events while holding the model row as serialization lock.
+    """Append lifecycle events while holding the model identity advisory lock.
 
-    Risk workers acquire this same row lock and retain it until their scoring
-    transaction commits, so revocation and score persistence have a serial order.
+    Risk workers acquire this same transaction-scoped lock and retain it until
+    their scoring transaction commits, so revocation and score persistence have
+    a serial order without requiring UPDATE on the immutable model row.
     """
     if event_type not in {"approved", "revoked"}:
         raise ValueError("unsupported_model_lifecycle_event")
     identity = (model_scope, model_scope_id, model_id, model_version)
+    lock_risk_model_identity(db, model_scope, model_scope_id, model_id, model_version)
     model = db.scalar(
         select(RiskModelVersion).where(
             RiskModelVersion.model_scope == model_scope,
             RiskModelVersion.model_scope_id == model_scope_id,
             RiskModelVersion.model_id == model_id,
             RiskModelVersion.model_version == model_version,
-        ).with_for_update()
+        )
     )
     if model is None:
         raise ValueError("risk_model_version_not_found")
@@ -170,12 +173,16 @@ def requeue_model_review_job(
     if job is None or job.status != "mapping_review":
         raise ValueError("risk_job_not_in_mapping_review")
     identity = model_identity or (job.model_scope, job.model_scope_id, job.model_id, job.model_version)
+    # Keep the job row lock first, matching project_pending_batch. Model
+    # lifecycle writers take this same advisory lock before reading approval
+    # history, so requeue does not need UPDATE privilege on immutable models.
+    lock_risk_model_identity(db, *identity)
     model = db.scalar(select(RiskModelVersion).where(
         RiskModelVersion.model_scope == identity[0],
         RiskModelVersion.model_scope_id == identity[1],
         RiskModelVersion.model_id == identity[2],
         RiskModelVersion.model_version == identity[3],
-    ).with_for_update())
+    ))
     if model is None:
         raise ValueError("risk_model_version_not_found")
     latest = db.scalar(select(RiskModelApprovalEvent).where(
@@ -442,8 +449,9 @@ def _persist_case(db: Session, job: RiskGenerationJob, model: RiskModelVersion) 
 def project_risk_job(db: Session, job: RiskGenerationJob) -> str:
     """Process one pinned job while serializing against model revocation.
 
-    The model row lock remains held in the caller's transaction through snapshot
-    insertion and job-state persistence. Lifecycle writers take that same lock.
+    The model identity advisory lock remains held in the caller's transaction
+    through snapshot insertion and job-state persistence. Lifecycle writers take
+    that same lock, so workers do not need UPDATE privileges on model definitions.
     """
     if job.resolved_model_scope is None:
         job.status = "mapping_review"
@@ -458,12 +466,13 @@ def project_risk_job(db: Session, job: RiskGenerationJob) -> str:
         job.resolved_model_scope, job.resolved_model_scope_id,
         job.resolved_model_id, job.resolved_model_version,
     )
+    lock_risk_model_identity(db, *model_identity)
     model = db.scalar(select(RiskModelVersion).where(
         RiskModelVersion.model_scope == model_identity[0],
         RiskModelVersion.model_scope_id == model_identity[1],
         RiskModelVersion.model_id == model_identity[2],
         RiskModelVersion.model_version == model_identity[3],
-    ).with_for_update())
+    ))
     approval = db.get(RiskModelApprovalEvent, job.approval_event_id) if job.approval_event_id else None
     if model is None:
         job.status, job.last_error_code = "mapping_review", "unknown_model_version"

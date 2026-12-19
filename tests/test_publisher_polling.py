@@ -37,6 +37,7 @@ def run_poller(monkeypatch, publish):
     client = FakeRedis()
     calls = []
     monkeypatch.setattr(publisher, "make_redis_client", lambda: client)
+    monkeypatch.setattr(publisher, "preflight_runtime_database", lambda: None)
     monkeypatch.setattr(publisher, "engine", type("Engine", (), {"dispose": lambda self: None})())
     monkeypatch.setattr(publisher, "publish_pending_batch", publish(calls, event))
     publisher.main(stop_event=event, redis_client=client, install_signals=False)

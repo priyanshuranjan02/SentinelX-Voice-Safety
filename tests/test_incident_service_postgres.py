@@ -6,10 +6,14 @@ import os
 from threading import Barrier
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import create_engine, event, func, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
 
+from postgres_test_support import install_test_search_path, validate_test_database_url
 from test_finding_persistence_postgres import isolated_database, _ensure_conversation, _ensure_policy
+from src.core.config import settings
 from src.db.models import (
     FindingCase, Incident, IncidentCaseLink, IncidentEvent,
 )
@@ -18,8 +22,12 @@ from src.incidents.service import (
     IncidentConflict, IncidentPolicyUnavailable, assign_incident, create_incident,
     transition_incident, update_case_link,
 )
-from src.operators.access import OperatorContext
-from src.operators.access import OperatorAccessDenied, resolve_operator_context
+from src.operators.access import (
+    OperatorAccessDenied,
+    OperatorContext,
+    RUNTIME_PROTECTED_TABLES,
+    resolve_operator_context,
+)
 from src.operators.identity import OperatorPrincipal
 from src.operators.provisioning import provision_operator_membership
 
@@ -27,6 +35,7 @@ pytestmark = pytest.mark.skipif(
     not os.getenv("TEST_DATABASE_URL"),
     reason="requires TEST_DATABASE_URL targeting disposable sentinelx_test",
 )
+TEST_RUNTIME_DATABASE_URL = os.getenv("TEST_RUNTIME_DATABASE_URL")
 
 TENANT = "finding-tenant"
 
@@ -59,7 +68,7 @@ def _tenant(db):
 
 
 def test_incident_creation_commands_links_and_gated_actions_are_transactional():
-    with isolated_database() as (sessions, engine, _schema):
+    with isolated_database() as (sessions, engine, _schema, _admin_engine):
         context = _prepare(sessions)
         with sessions.begin() as db:
             _tenant(db)
@@ -146,7 +155,7 @@ def test_incident_creation_commands_links_and_gated_actions_are_transactional():
 
 
 def test_concurrent_identical_incident_creation_is_idempotent():
-    with isolated_database() as (sessions, _engine, _schema):
+    with isolated_database() as (sessions, _engine, _schema, _admin_engine):
         context = _prepare(sessions, case_ids=(1,))
         barrier = Barrier(2)
 
@@ -170,7 +179,7 @@ def test_concurrent_identical_incident_creation_is_idempotent():
 
 
 def test_concurrent_incident_commands_have_one_version_winner():
-    with isolated_database() as (sessions, _engine, _schema):
+    with isolated_database() as (sessions, _engine, _schema, _admin_engine):
         context = _prepare(sessions, case_ids=(1,))
         with sessions.begin() as db:
             _tenant(db)
@@ -206,7 +215,7 @@ def test_concurrent_incident_commands_have_one_version_winner():
 
 
 def test_alembic_installed_triggers_protect_history_and_audit_atomicity():
-    with isolated_database() as (sessions, _engine, _schema):
+    with isolated_database() as (sessions, _engine, _schema, _admin_engine):
         context = _prepare(sessions, case_ids=(1,))
         with sessions.begin() as db:
             _tenant(db)
@@ -237,7 +246,7 @@ def test_alembic_installed_triggers_protect_history_and_audit_atomicity():
 
 
 def test_assignment_requires_an_active_incident_role_and_versions_the_command():
-    with isolated_database() as (sessions, _engine, _schema):
+    with isolated_database() as (sessions, _engine, _schema, _admin_engine):
         context = _prepare(sessions, case_ids=(1,))
         with sessions.begin() as db:
             target_id, _created, _roles = provision_operator_membership(
@@ -263,74 +272,92 @@ def test_assignment_requires_an_active_incident_role_and_versions_the_command():
 
 
 def test_incident_metrics_are_tenant_scoped_and_use_explicit_utc_window():
-    with isolated_database() as (sessions, _engine, _schema):
-        context = _prepare(sessions, case_ids=(1,))
-        with sessions.begin() as db:
-            _tenant(db)
-            create_incident(db, context=context, case_id=1, idempotency_key="metrics-create")
-        with sessions.begin() as db:
-            _tenant(db)
-            result = incident_metrics(
-                window_start=datetime(2026, 12, 4, tzinfo=timezone.utc),
-                window_end=datetime(2026, 12, 6, tzinfo=timezone.utc),
-                context=context,
-                db=db,
-            )
-            assert result["window_basis"] == "incident_created_at_utc"
-            assert result["incident_count_by_status"] == {"open": 1}
-            assert result["incident_count_by_priority"] == {"unassigned": 1}
-            assert result["incident_count_by_finding_type"] == {"policy_violation": 1}
-            assert result["unassigned_nonclosed_count"] == 1
-            assert result["case_review_backlog_by_model"] == []
+    created_at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+
+    def set_fixture_incident_timestamp(session, _flush_context, _instances):
+        for row in session.new:
+            if isinstance(row, Incident) and row.created_at is None:
+                row.created_at = created_at
+
+    # Incident.created_at is database-protected as immutable, so seed the fixed
+    # test timestamp on INSERT instead of updating it after create_incident().
+    with isolated_database() as (sessions, _engine, _schema, _admin_engine):
+        # Attach the hook to this fixture's factory, never to the global Session
+        # class, so unrelated tests and application sessions cannot be affected.
+        event.listen(sessions, "before_flush", set_fixture_incident_timestamp)
+        try:
+            context = _prepare(sessions, case_ids=(1,))
+            with sessions.begin() as db:
+                _tenant(db)
+                create_incident(db, context=context, case_id=1, idempotency_key="metrics-create")
+            with sessions.begin() as db:
+                _tenant(db)
+                result = incident_metrics(
+                    window_start=datetime(2026, 12, 4, tzinfo=timezone.utc),
+                    window_end=datetime(2026, 12, 6, tzinfo=timezone.utc),
+                    context=context,
+                    db=db,
+                )
+                assert result["window_basis"] == "incident_created_at_utc"
+                assert result["incident_count_by_status"] == {"open": 1}
+                assert result["incident_count_by_priority"] == {"unassigned": 1}
+                assert result["incident_count_by_finding_type"] == {"policy_violation": 1}
+                assert result["unassigned_nonclosed_count"] == 1
+                assert result["case_review_backlog_by_model"] == []
+        finally:
+            event.remove(sessions, "before_flush", set_fixture_incident_timestamp)
 
 
 def test_nonowner_runtime_role_enforces_incident_tenant_rls():
-    import uuid
-
-    with isolated_database() as (sessions, engine, schema):
+    if not TEST_RUNTIME_DATABASE_URL:
+        pytest.skip("requires TEST_RUNTIME_DATABASE_URL using standalone sentinelx_runtime on sentinelx_test")
+    with isolated_database() as (sessions, engine, schema, _admin_engine):
         context = _prepare(sessions, case_ids=(1,))
         with sessions.begin() as db:
             _tenant(db)
             incident, _ = create_incident(db, context=context, case_id=1, idempotency_key="rls-incident")
             incident_id = incident.id
-        role = f"sx_incident_runtime_{uuid.uuid4().hex[:12]}"
+        runtime_url = validate_test_database_url(
+            TEST_RUNTIME_DATABASE_URL, settings.database_url, required_database="sentinelx_test"
+        )
+        if make_url(runtime_url).username != "sentinelx_runtime":
+            pytest.fail("TEST_RUNTIME_DATABASE_URL must use standalone sentinelx_runtime")
+        runtime_engine = create_engine(
+            runtime_url,
+            pool_pre_ping=True,
+            connect_args={"connect_timeout": 5, "options": "-c statement_timeout=10000"},
+        )
+        install_test_search_path(runtime_engine, schema)
+        runtime_sessions = sessionmaker(bind=runtime_engine, expire_on_commit=False)
         with engine.begin() as connection:
-            connection.execute(text(f'CREATE ROLE "{role}" NOLOGIN'))
-            connection.execute(text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"'))
+            connection.execute(text(f'GRANT USAGE ON SCHEMA "{schema}" TO sentinelx_runtime'))
             connection.execute(text(
-                f'GRANT SELECT ON operator_identities, tenant_operator_memberships, '
-                f'tenant_operator_role_grants, incidents, incident_case_links, incident_events TO "{role}"'
+                'GRANT SELECT ON operator_identities, tenant_operator_memberships, '
+                'tenant_operator_role_grants, incidents, incident_case_links, incident_events '
+                'TO sentinelx_runtime'
             ))
         try:
-            with sessions.begin() as db:
-                db.execute(text(f'SET LOCAL ROLE "{role}"'))
+            with runtime_sessions.begin() as db:
                 verified_context = resolve_operator_context(
                     db, principal=context.principal, tenant_id=TENANT,
                     required_roles=frozenset({"viewer", "responder", "manager"}),
-                    protected_tables=(
-                        "tenant_operator_memberships", "tenant_operator_role_grants",
-                        "incidents", "incident_case_links", "incident_events",
-                    ),
+                    protected_tables=RUNTIME_PROTECTED_TABLES,
+                    protected_schema=schema,
                 )
                 assert verified_context.operator_id == context.operator_id
-                assert db.scalar(text("SELECT current_user")) == role
+                assert db.scalar(text("SELECT current_user")) == "sentinelx_runtime"
                 assert db.scalar(select(func.count()).select_from(Incident).where(Incident.id == incident_id)) == 1
                 db.execute(text("SELECT set_config('app.tenant_id', 'other-tenant', true)"))
                 assert db.scalar(select(func.count()).select_from(Incident)) == 0
 
-            with sessions.begin() as db:
-                db.execute(text(f'SET LOCAL ROLE "{role}"'))
+            with runtime_sessions.begin() as db:
                 with pytest.raises(OperatorAccessDenied):
                     resolve_operator_context(
                         db, principal=context.principal, tenant_id="other-tenant",
                         required_roles=frozenset({"viewer", "responder", "manager"}),
-                        protected_tables=(
-                            "tenant_operator_memberships", "tenant_operator_role_grants",
-                            "incidents", "incident_case_links", "incident_events",
-                        ),
+                        protected_tables=RUNTIME_PROTECTED_TABLES,
+                        protected_schema=schema,
                     )
                 assert db.scalar(select(func.count()).select_from(Incident)) == 0
         finally:
-            with engine.begin() as connection:
-                connection.execute(text(f'DROP OWNED BY "{role}"'))
-                connection.execute(text(f'DROP ROLE "{role}"'))
+            runtime_engine.dispose()

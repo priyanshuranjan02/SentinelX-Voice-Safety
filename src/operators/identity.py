@@ -12,6 +12,8 @@ from typing import Protocol
 
 from fastapi import Header, HTTPException, Request, status
 
+from src.core.config import settings
+
 
 class OperatorAuthenticationError(Exception):
     """Raised by an installed verifier when a presented token is invalid."""
@@ -41,6 +43,15 @@ async def get_operator_principal(
     authorization: str | None = Header(default=None),
 ) -> OperatorPrincipal:
     """Authenticate a bearer token through the explicitly configured verifier."""
+    if not settings.operator_auth_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Operator authentication is disabled",
+        )
+    if authorization is None and request.cookies.get("sentinelx_session"):
+        from src.operators.workos_auth import get_browser_principal
+
+        return get_browser_principal(request)
     if not isinstance(authorization, str):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

@@ -2,9 +2,9 @@
 
 ## Safety boundary
 
-All Task 012 runtime tests use the separate Compose project `sentinelx-task012`. The override maps its PostgreSQL service to a fresh `sentinelx_test` database on a project-specific named volume, its Redis service to logical database 15, and publishes API/PostgreSQL/Redis on ports 58000/55432/56379. The existing project's `sentinelx` database and persistent volume are not the target. Do not use `docker compose down -v`; stop services normally and retain the runtime volume for inspection.
+All Task 012 runtime tests use the separate Compose project `sentinelx-task012`. The override maps its PostgreSQL service to a fresh `sentinelx_test` database on a project-specific named volume, its Redis service to logical database 15, and publishes API/PostgreSQL/Redis on ports 58000/55432/56379. API uses `sentinelx_api`, workers use `sentinelx_runtime`, migrations use the migrator role, and Task 012's policy/credential setup helpers require `TASK012_POLICY_ADMIN_DATABASE_URL` and `TASK012_CREDENTIAL_ISSUER_DATABASE_URL` pointing to the same isolated database with the named roles. These helpers intentionally do not fall back to ordinary `.env` administrative URLs. The one-command `make demo` provisions random roles and grants in a uniquely named disposable project; a persistent load-test project must be provisioned with the documented role scripts first. The existing project's `sentinelx` database and persistent volume are not the target. Do not use `docker compose down -v`; stop services normally and retain the runtime volume for inspection.
 
-The failure-injection runner checks its project prefix and parses Compose configuration before it can stop a service. Keep `TASK012_COMPOSE_PROJECT` at its default or use a project name beginning `sentinelx-task012`. Do not point the host-side `TASK012_DATABASE_URL` anywhere except `sentinelx_test`.
+The failure-injection runner checks its project prefix and parses merged Compose configuration before it can stop a service, including `MIGRATION_DATABASE_URL`. All standalone runners require `TASK012_DISPOSABLE_TARGET=sentinelx_test` plus API, runtime, credential-issuer, and policy-admin URLs using their named roles against the same local `sentinelx_test` database. Host-run commands must use loopback database hosts and API/Redis endpoints on `TASK012_API_PORT`/`TASK012_REDIS_PORT` (defaults 58000/56379). The Compose demo marks its execution context explicitly and may use only internal `api:8000` and `redis:6379` endpoints; Redis must use DB 15. Loopback hostname checks cannot identify SSH tunnels or other port-forwards, so independently verify the destination service and database identities before destructive failure injection. The acknowledgement is an operator assertion, not proof that a database volume is disposable; verify the project and resource identity before running. Never use application or production URLs.
 
 ## Start and smoke test
 
@@ -12,9 +12,13 @@ The failure-injection runner checks its project prefix and parses Compose config
 docker compose -p sentinelx-task012 -f docker-compose.yml \
   -f scripts/task012/compose.override.yml up --build -d
 TASK012_API_URL=http://127.0.0.1:58000 \
-TASK012_DATABASE_URL=postgresql+psycopg://sentinelx:sentinelx@localhost:55432/sentinelx_test \
+TASK012_DISPOSABLE_TARGET=sentinelx_test \
+TASK012_DATABASE_URL=${TASK012_DATABASE_URL:?Set the runtime-role URL for sentinelx_test} \
+TASK012_API_DATABASE_URL=${TASK012_API_DATABASE_URL:?Set the API-role URL for the same sentinelx_test} \
+TASK012_POLICY_ADMIN_DATABASE_URL=${TASK012_POLICY_ADMIN_DATABASE_URL:?Set the policy-admin URL for the same sentinelx_test} \
+TASK012_CREDENTIAL_ISSUER_DATABASE_URL=${TASK012_CREDENTIAL_ISSUER_DATABASE_URL:?Set the credential-issuer URL for the same sentinelx_test} \
 TASK012_REDIS_URL=redis://localhost:56379/15 \
-TASK012_CREDENTIAL_PEPPER=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+TASK012_CREDENTIAL_PEPPER=${TASK012_CREDENTIAL_PEPPER:?Set a unique test-only pepper} \
   .venv/bin/python -m scripts.task012.e2e_smoke
 ```
 
@@ -35,10 +39,10 @@ Profiles:
 - `sustained`: baseline arrival rate over a longer selected duration to reveal queue and connection buildup.
 - `duplicate`: repeats identical HTTP submissions and, after first processing, appends a duplicate Redis stream delivery for each event.
 
-Example commands (choose a segments-per-call assumption explicitly):
+Example commands (choose a segments-per-call assumption explicitly). Set the three role URLs to the same disposable `sentinelx_test` database; do not reuse an application or production URL:
 
 ```sh
-TASK012_API_URL=http://127.0.0.1:58000 TASK012_DATABASE_URL=postgresql+psycopg://sentinelx:sentinelx@localhost:55432/sentinelx_test TASK012_REDIS_URL=redis://localhost:56379/15 \
+TASK012_DISPOSABLE_TARGET=sentinelx_test TASK012_API_URL=http://127.0.0.1:58000 TASK012_DATABASE_URL=${TASK012_DATABASE_URL:?Set the runtime-role sentinelx_test URL} TASK012_API_DATABASE_URL=${TASK012_API_DATABASE_URL:?Set the API-role URL for the same test database} TASK012_POLICY_ADMIN_DATABASE_URL=${TASK012_POLICY_ADMIN_DATABASE_URL:?Set the policy-admin URL for the same test database} TASK012_CREDENTIAL_ISSUER_DATABASE_URL=${TASK012_CREDENTIAL_ISSUER_DATABASE_URL:?Set the issuer URL for the same test database} TASK012_REDIS_URL=redis://localhost:56379/15 \
   .venv/bin/python -m scripts.task012.load_profile --profile baseline --calls-per-day 100000 --segments-per-call 4 --users 8 --payload-bytes 512 --duration-seconds 30
 # Repeat with --profile burst --burst-multiplier 5 --duration-seconds 10
 # Repeat with --profile sustained --duration-seconds 300
@@ -50,7 +54,14 @@ Metrics include request counts, duplicate responses, HTTP p50/p95/p99, actual ar
 ## Failure scenarios
 
 ```sh
-TASK012_API_URL=http://127.0.0.1:58000 TASK012_DATABASE_URL=postgresql+psycopg://sentinelx:sentinelx@localhost:55432/sentinelx_test TASK012_REDIS_URL=redis://localhost:56379/15 \
+TASK012_DISPOSABLE_TARGET=sentinelx_test \
+TASK012_API_URL=http://127.0.0.1:58000 \
+TASK012_DATABASE_URL=${TASK012_DATABASE_URL:?Set runtime-role URL for sentinelx_test} \
+TASK012_API_DATABASE_URL=${TASK012_API_DATABASE_URL:?Set API-role URL for sentinelx_test} \
+TASK012_POLICY_ADMIN_DATABASE_URL=${TASK012_POLICY_ADMIN_DATABASE_URL:?Set policy-admin URL for sentinelx_test} \
+TASK012_CREDENTIAL_ISSUER_DATABASE_URL=${TASK012_CREDENTIAL_ISSUER_DATABASE_URL:?Set issuer URL for sentinelx_test} \
+TASK012_CREDENTIAL_PEPPER=${TASK012_CREDENTIAL_PEPPER:?Set a unique test-only 256-bit hex pepper} \
+TASK012_REDIS_URL=redis://localhost:56379/15 \
   .venv/bin/python -m scripts.task012.failure_injection --scenario all
 ```
 

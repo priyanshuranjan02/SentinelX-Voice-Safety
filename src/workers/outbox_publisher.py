@@ -15,10 +15,49 @@ from sqlalchemy import case, func, select, tuple_, update
 from src.core.config import settings
 from src.core.redis_client import create_redis_client
 from src.db.models import OutboxRecord
+from src.db.runtime_preflight import preflight_runtime_database
 from src.db.session import SessionLocal, engine
 
 logger = logging.getLogger(__name__)
 Claim = tuple[int, str, str, dict[str, Any]]
+
+# The stream and event-id index are updated atomically. If the index points at an
+# entry that disappeared after Redis recovery, the event is appended again.
+ENSURE_EVENT_SCRIPT = """
+local prior_id = redis.call('HGET', KEYS[2], ARGV[1])
+if prior_id then
+  local entries = redis.call('XRANGE', KEYS[1], prior_id, prior_id, 'COUNT', 1)
+  if #entries > 0 then
+    local fields = entries[1][2]
+    for i = 1, #fields, 2 do
+      if fields[i] == 'event_id' and fields[i + 1] == ARGV[1] then
+        return prior_id
+      end
+    end
+  end
+end
+local stream_id = redis.call('XADD', KEYS[1], '*', 'event_id', ARGV[1], 'payload', ARGV[2])
+redis.call('HSET', KEYS[2], ARGV[1], stream_id)
+return stream_id
+"""
+
+
+def event_index_key() -> str:
+    return f"{settings.redis_stream_key}:event-index"
+
+
+def ensure_event_published(redis_client: Redis, event_id: str, payload: dict[str, Any]) -> str:
+    """Idempotently ensure an event ID exists in the untrimmed Redis stream."""
+    encoded_payload = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    stream_id = redis_client.eval(
+        ENSURE_EVENT_SCRIPT,
+        2,
+        settings.redis_stream_key,
+        event_index_key(),
+        event_id,
+        encoded_payload,
+    )
+    return stream_id.decode() if isinstance(stream_id, bytes) else str(stream_id)
 
 
 class RedisUnavailable(RuntimeError):
@@ -211,7 +250,9 @@ def publish_pending_batch(
                 break
 
             try:
-                message = {"event_id": event_id, "payload": json.dumps(payload)}
+                # Validate serializability before the Redis call so malformed
+                # payloads consume the bounded poison-record retry budget.
+                json.dumps(payload, separators=(",", ":"), sort_keys=True)
             except (TypeError, ValueError) as exc:
                 try:
                     release_claim(record_id, token, f"payload serialization failed: {exc}")
@@ -233,12 +274,7 @@ def publish_pending_batch(
                 raise AcknowledgementFailure(str(exc)) from exc
 
             try:
-                redis_client.xadd(
-                    settings.redis_stream_key,
-                    message,
-                    maxlen=settings.redis_stream_maxlen,
-                    approximate=True,
-                )
+                ensure_event_published(redis_client, event_id, payload)
             except (RedisConnectionError, RedisTimeoutError, RedisError) as exc:
                 _release_safely(claims[index:], exc)
                 logger.warning("Redis transport unavailable publishing %s; stopping batch", event_id)
@@ -278,6 +314,72 @@ def publish_pending_batch(
             redis_client.close()
 
 
+def reconcile_published_batch(
+    redis_client: Redis,
+    after_id: int = 0,
+    batch_size: int | None = None,
+) -> tuple[int | None, int]:
+    """Reconcile a bounded keyset page of PostgreSQL-published events.
+
+    A missing or stale Redis index/stream entry is republished from PostgreSQL.
+    A missing index with a surviving stream entry can create a duplicate; event
+    consumers deduplicate by the stable event_id and processing receipt.
+    """
+    batch_size = batch_size or settings.outbox_reconcile_batch_size
+    with SessionLocal() as db:
+        rows = db.execute(
+            select(OutboxRecord.id, OutboxRecord.event_id, OutboxRecord.payload)
+            .where(OutboxRecord.status == "published", OutboxRecord.id > after_id)
+            .order_by(OutboxRecord.id)
+            .limit(batch_size)
+        ).all()
+    if not rows:
+        return None, 0
+    for record_id, event_id, payload in rows:
+        ensure_event_published(redis_client, event_id, payload)
+        logger.info(
+            "outbox_reconciled_event",
+            extra={"outbox_event": "reconciled", "record_id": record_id, "event_id": event_id},
+        )
+    return int(rows[-1].id), len(rows)
+
+
+def log_outbox_health(redis_client: Redis) -> None:
+    """Emit bounded operational counters; external monitoring alerts on these logs."""
+    with SessionLocal() as db:
+        status_rows = db.execute(
+            select(OutboxRecord.status, func.count(), func.min(OutboxRecord.created_at))
+            .group_by(OutboxRecord.status)
+        ).all()
+        expired_claims = db.scalar(
+            select(func.count()).select_from(OutboxRecord).where(
+                OutboxRecord.status == "claimed",
+                OutboxRecord.claimed_until <= func.clock_timestamp(),
+            )
+        )
+        oldest_unpublished = db.scalar(
+            select(func.extract("epoch", func.clock_timestamp() - func.min(OutboxRecord.created_at)))
+            .where(OutboxRecord.status.in_(("pending", "claimed")))
+        )
+    stream_length = redis_client.xlen(settings.redis_stream_key)
+    try:
+        pending = redis_client.xpending(settings.redis_stream_key, settings.consumer_group_name)
+        pending_count = int(pending.get("pending", 0))
+    except RedisError:
+        pending_count = None  # The consumer group may not exist before its first start.
+    status_counts = {str(row[0]): int(row[1]) for row in status_rows}
+    health = {
+        "pending_count": status_counts.get("pending", 0),
+        "claimed_count": status_counts.get("claimed", 0),
+        "failed_count": status_counts.get("failed", 0),
+        "expired_claim_count": int(expired_claims or 0),
+        "oldest_unpublished_age_seconds": float(oldest_unpublished) if oldest_unpublished is not None else None,
+        "redis_stream_length": int(stream_length),
+        "redis_consumer_pending_count": pending_count,
+    }
+    logger.log(logging.ERROR if health["failed_count"] else logging.INFO, "outbox_health_snapshot", extra=health)
+
+
 def _install_signal_handlers(stop_event: threading.Event):
     previous = {}
     shutdown_deadline: list[float | None] = [None]
@@ -299,6 +401,7 @@ def main(
     redis_client: Redis | None = None,
     install_signals: bool = True,
 ) -> None:
+    preflight_runtime_database()
     stop_event = stop_event or threading.Event()
     client = redis_client or make_redis_client()
     owns_client = redis_client is None
@@ -307,6 +410,9 @@ def main(
     else:
         previous_handlers, shutdown_deadline = {}, [None]
     consecutive_failures = 0
+    reconcile_cursor = 0
+    next_reconcile_at = 0.0
+    next_health_at = 0.0
     try:
         while not stop_event.is_set():
             try:
@@ -315,6 +421,32 @@ def main(
                     stop_event=stop_event,
                     shutdown_deadline=shutdown_deadline,
                 )
+                now_monotonic = time.monotonic()
+                if now_monotonic >= next_reconcile_at:
+                    try:
+                        next_cursor, reconciled = reconcile_published_batch(client, reconcile_cursor)
+                        if next_cursor is None:
+                            reconcile_cursor = 0
+                            next_reconcile_at = now_monotonic + settings.outbox_reconcile_interval_seconds
+                            logger.info("outbox_reconciliation_cycle_complete")
+                        else:
+                            reconcile_cursor = next_cursor
+                            logger.info(
+                                "outbox_reconciliation_page_complete",
+                                extra={"reconciled_count": reconciled, "cursor": reconcile_cursor},
+                            )
+                    except Exception:
+                        logger.exception("Outbox reconciliation failed; retrying on the next poll")
+                        next_reconcile_at = now_monotonic + min(
+                            settings.outbox_poll_interval_seconds * 2,
+                            settings.outbox_reconcile_interval_seconds,
+                        )
+                if now_monotonic >= next_health_at:
+                    try:
+                        log_outbox_health(client)
+                    except Exception:
+                        logger.exception("Outbox health snapshot failed")
+                    next_health_at = now_monotonic + settings.outbox_health_log_interval_seconds
                 consecutive_failures = 0
             except Exception:
                 consecutive_failures += 1

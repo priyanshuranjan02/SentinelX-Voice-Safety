@@ -458,6 +458,10 @@ def test_signal_shutdown_leaves_unprocessed_messages_recoverable(
 
     monkeypatch.setattr(event_consumer, "read_new_messages", read_and_signal)
     monkeypatch.setattr(event_consumer, "engine", type("Engine", (), {"dispose": lambda self: None})())
+    # This test verifies signal handling and Redis PEL recoverability using its
+    # injected session factory. Startup preflight is covered separately by the
+    # worker preflight tests and must not connect to the module's Compose DB URL.
+    monkeypatch.setattr(event_consumer, "preflight_runtime_database", lambda: None)
     event_consumer.main(
         stop_event=Event(),
         redis_client=client,

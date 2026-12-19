@@ -9,7 +9,10 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm import Session
 
 from src.core.config import settings
@@ -30,6 +33,10 @@ class CredentialConfigurationError(Exception):
     """Credential pepper is missing or malformed."""
 
 
+class CredentialIssuerDatabaseConfigurationError(Exception):
+    """Dedicated credential-issuer database configuration is missing or unsafe."""
+
+
 @dataclass(frozen=True)
 class ProducerPrincipal:
     credential_id: str
@@ -45,6 +52,15 @@ class IssuedCredential:
     agent_id: str
     name: str
     expires_at: datetime | None
+
+
+def _lock_credential_id(db: Session, credential_id: str) -> None:
+    """Serialize auth and lifecycle changes for one credential until txn end.
+
+    ``hashtextextended`` collisions can only serialize unrelated IDs; the hash is
+    never used as an identity or authorization decision.
+    """
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(credential_id, 0))))
 
 
 def pepper_bytes(configured_value: str | None = None) -> bytes:
@@ -143,6 +159,7 @@ def rotate_producer_credential(
 ) -> IssuedCredential:
     resolved_pepper = pepper or pepper_bytes()
     with db.begin():
+        _lock_credential_id(db, old_credential_id)
         old = db.scalar(
             select(ProducerCredential)
             .where(ProducerCredential.credential_id == old_credential_id)
@@ -162,6 +179,7 @@ def rotate_producer_credential(
 
 def revoke_producer_credential(db: Session, credential_id: str) -> bool:
     with db.begin():
+        _lock_credential_id(db, credential_id)
         credential = db.scalar(
             select(ProducerCredential)
             .where(ProducerCredential.credential_id == credential_id)
@@ -198,10 +216,10 @@ def authenticate_producer(
             credential_id, secret = token_id, token_secret
 
     candidate = _digest(resolved_pepper, credential_id, secret)
+    _lock_credential_id(db, credential_id)
     credential = db.scalar(
         select(ProducerCredential)
         .where(ProducerCredential.credential_id == credential_id)
-        .with_for_update(read=True)
     )
     expected = credential.secret_hash if credential is not None else _DUMMY_DIGEST
     digest_matches = hmac.compare_digest(candidate, expected)
@@ -232,6 +250,44 @@ def _parse_expiration(value: str | None) -> datetime | None:
     return result.astimezone(timezone.utc)
 
 
+def _credential_issuer_session_factory(configured_url=None):
+    """Create an issuer engine that refuses runtime or owner database URLs."""
+    configured = (
+        configured_url
+        if configured_url is not None
+        else settings.credential_issuer_database_url
+    )
+    if configured is None or not configured.get_secret_value().strip():
+        raise CredentialIssuerDatabaseConfigurationError(
+            "CREDENTIAL_ISSUER_DATABASE_URL for sentinelx_credential_issuer is required"
+        )
+    try:
+        url = make_url(configured.get_secret_value())
+    except (ArgumentError, TypeError, ValueError):
+        raise CredentialIssuerDatabaseConfigurationError(
+            "CREDENTIAL_ISSUER_DATABASE_URL must use the credential-issuer role"
+        ) from None
+    if url.get_backend_name() != "postgresql" or url.username != "sentinelx_credential_issuer":
+        raise CredentialIssuerDatabaseConfigurationError(
+            "CREDENTIAL_ISSUER_DATABASE_URL must use the credential-issuer role"
+        )
+    try:
+        engine = create_engine(
+            url,
+            pool_pre_ping=True,
+            pool_timeout=1,
+            connect_args={
+                "connect_timeout": 2,
+                "options": "-c statement_timeout=5000 -c lock_timeout=3000",
+            },
+        )
+    except (ArgumentError, TypeError, ValueError):
+        raise CredentialIssuerDatabaseConfigurationError(
+            "CREDENTIAL_ISSUER_DATABASE_URL must use the credential-issuer role"
+        ) from None
+    return engine, sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
 def main() -> None:
     """Operator-only local CLI. The raw token is printed once after commit."""
     parser = argparse.ArgumentParser(description="Provision SentinelX producer credentials")
@@ -248,10 +304,10 @@ def main() -> None:
     revoke.add_argument("--credential-id", required=True)
     args = parser.parse_args()
 
-    from src.db.session import SessionLocal
-
+    engine = None
     try:
-        with SessionLocal() as db:
+        engine, issuer_sessions = _credential_issuer_session_factory()
+        with issuer_sessions() as db:
             if args.action == "revoke":
                 if not revoke_producer_credential(db, args.credential_id):
                     parser.error("credential ID not found")
@@ -271,9 +327,12 @@ def main() -> None:
         print(f"Tenant: {issued.tenant_id}; agent: {issued.agent_id}; name: {issued.name}")
         print("Copy this token now; it will not be shown again:")
         print(issued.token)
-    except (CredentialConfigurationError, ValueError) as exc:
+    except (CredentialConfigurationError, CredentialIssuerDatabaseConfigurationError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(2) from exc
+    finally:
+        if engine is not None:
+            engine.dispose()
 
 
 if __name__ == "__main__":

@@ -1,19 +1,22 @@
 """Structured fact persistence tests using isolated disposable PostgreSQL schemas."""
 
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event as sqlalchemy_event, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from postgres_test_support import install_test_search_path, validate_test_database_url
 from src.core.config import settings
+from src.api.routes.events import router as events_router
 from src.db.base import Base
 from src.db.models import Conversation, OutboxRecord, ProducerCredential, StructuredFactRecord, VoiceEvent
 from src.db.session import get_db
@@ -191,6 +194,7 @@ def test_fact_api_status_codes_and_response(fact_sessions, producer_token, monke
 
     app.dependency_overrides[get_db] = override_db
     monkeypatch.setattr(settings, "producer_credential_pepper", SecretStr(TEST_PEPPER.hex()))
+    app.state.redis_client = _RateLimitRedis()
     try:
         client = TestClient(app)
         request = fact().model_dump(mode="json")
@@ -316,3 +320,160 @@ def test_concurrent_credential_verification(fact_sessions, producer_token):
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(verify), pool.submit(verify)]
         assert futures[0].result(timeout=20) == futures[1].result(timeout=20)
+
+
+def _wait_for_postgres_lock_wait(sessions, pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with sessions.begin() as observer:
+            wait_type = observer.scalar(
+                text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+                {"pid": pid},
+            )
+        if wait_type == "Lock":
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.mark.parametrize("lifecycle_action", ["rotate", "revoke"])
+def test_authentication_serializes_with_concurrent_rotation_and_revocation(
+    fact_sessions, producer_token, lifecycle_action
+):
+    """The auth txn holds the xact advisory lock through commit; lifecycle waits."""
+    credential_id = producer_token.removeprefix("Bearer ").split(".", 1)[0]
+    update_started = Event()
+    allow_update = Event()
+    auth_attempting = Event()
+    auth_pid: dict[str, int] = {}
+    engine = fact_sessions.kw["bind"]
+
+    def pause_lifecycle_update(_conn, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().upper().startswith("UPDATE PRODUCER_CREDENTIALS"):
+            update_started.set()
+            if not allow_update.wait(timeout=10):
+                raise TimeoutError("test did not release the lifecycle update")
+
+    def change_credential():
+        with fact_sessions() as db:
+            if lifecycle_action == "rotate":
+                return rotate_producer_credential(
+                    db,
+                    credential_id,
+                    tenant_id="tenant-1",
+                    agent_id="agent-1",
+                    name="concurrent rotation",
+                    pepper=TEST_PEPPER,
+                )
+            return revoke_producer_credential(db, credential_id)
+
+    def authenticate_old_credential():
+        with fact_sessions() as db:
+            with db.begin():
+                auth_pid["pid"] = db.scalar(select(func.pg_backend_pid()))
+                auth_attempting.set()
+                return authenticate_producer(db, producer_token, pepper=TEST_PEPPER)
+
+    sqlalchemy_event.listen(engine, "before_cursor_execute", pause_lifecycle_update)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lifecycle_future = pool.submit(change_credential)
+            assert update_started.wait(timeout=10), "lifecycle path did not reach its protected update"
+            auth_future = pool.submit(authenticate_old_credential)
+            assert auth_attempting.wait(timeout=5)
+            assert _wait_for_postgres_lock_wait(fact_sessions, auth_pid["pid"]), (
+                "authentication did not wait on the lifecycle transaction's advisory lock"
+            )
+            assert not auth_future.done()
+            allow_update.set()
+            lifecycle_result = lifecycle_future.result(timeout=10)
+            with pytest.raises(ProducerAuthenticationError):
+                auth_future.result(timeout=10)
+    finally:
+        allow_update.set()
+        sqlalchemy_event.remove(engine, "before_cursor_execute", pause_lifecycle_update)
+
+    if lifecycle_action == "rotate":
+        with fact_sessions() as db, db.begin():
+            assert authenticate_producer(
+                db, f"Bearer {lifecycle_result.token}", pepper=TEST_PEPPER
+            ).credential_id == lifecycle_result.credential_id
+    else:
+        assert lifecycle_result is True
+
+
+class _RateLimitRedis:
+    def __init__(self):
+        self.counts = {}
+
+    def eval(self, _script, _keys, key, _window):
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key], 60
+
+
+def _event_api(fact_sessions, limiter):
+    app = FastAPI()
+    app.state.redis_client = limiter
+    app.include_router(events_router, prefix="/api/v1")
+
+    def override_db():
+        with fact_sessions() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_db
+    return TestClient(app)
+
+
+def transcript_event(event_id, tenant_id="tenant-1", agent_id="agent-1"):
+    return {
+        "event_id": event_id, "tenant_id": tenant_id, "conversation_id": f"ingest-{event_id}",
+        "agent_id": agent_id, "sequence_no": 4, "speaker": "agent", "text": "hello",
+        "occurred_at": "2026-12-04T10:00:00Z",
+    }
+
+
+def test_event_api_requires_scoped_producer_before_persisting(fact_sessions, producer_token, monkeypatch):
+    monkeypatch.setattr(settings, "producer_credential_pepper", SecretStr(TEST_PEPPER.hex()))
+    client = _event_api(fact_sessions, _RateLimitRedis())
+    response = client.post("/api/v1/events", json=transcript_event("unauth-event"))
+    assert response.status_code == 401
+    with fact_sessions() as db:
+        assert db.scalar(select(func.count()).select_from(VoiceEvent).where(VoiceEvent.event_id == "unauth-event")) == 0
+        assert db.scalar(select(func.count()).select_from(OutboxRecord).where(OutboxRecord.event_id == "unauth-event")) == 0
+
+    valid = client.post("/api/v1/events", json=transcript_event("authorized-event"), headers={"Authorization": producer_token})
+    assert valid.status_code == 202
+    assert valid.json()["status"] == "accepted"
+    spoofed = client.post(
+        "/api/v1/events", json=transcript_event("spoof-event", "tenant-2", "agent-2"),
+        headers={"Authorization": producer_token},
+    )
+    assert spoofed.status_code == 403
+    with fact_sessions() as db:
+        assert db.scalar(select(func.count()).select_from(VoiceEvent).where(VoiceEvent.event_id == "spoof-event")) == 0
+        assert db.scalar(select(func.count()).select_from(OutboxRecord).where(OutboxRecord.event_id == "spoof-event")) == 0
+
+
+def test_revoked_producer_cannot_ingest_events(fact_sessions, producer_token, monkeypatch):
+    monkeypatch.setattr(settings, "producer_credential_pepper", SecretStr(TEST_PEPPER.hex()))
+    credential_id = producer_token.split(" ", 1)[1].split(".", 1)[0]
+    with fact_sessions() as db:
+        assert revoke_producer_credential(db, credential_id)
+    response = _event_api(fact_sessions, _RateLimitRedis()).post(
+        "/api/v1/events", json=transcript_event("revoked-event"), headers={"Authorization": producer_token}
+    )
+    assert response.status_code == 401
+    with fact_sessions() as db:
+        assert db.scalar(select(func.count()).select_from(VoiceEvent).where(VoiceEvent.event_id == "revoked-event")) == 0
+
+
+def test_event_api_returns_429_for_limited_source(fact_sessions, producer_token, monkeypatch):
+    monkeypatch.setattr(settings, "producer_credential_pepper", SecretStr(TEST_PEPPER.hex()))
+    monkeypatch.setattr(settings, "event_ingest_ip_requests_per_minute", 1)
+    client = _event_api(fact_sessions, _RateLimitRedis())
+    headers = {"Authorization": producer_token}
+    first = client.post("/api/v1/events", json=transcript_event("limit-1"), headers=headers)
+    second = client.post("/api/v1/events", json=transcript_event("limit-2"), headers=headers)
+    assert first.status_code == 202
+    assert second.status_code == 429
+    assert second.headers["retry-after"] == "60"

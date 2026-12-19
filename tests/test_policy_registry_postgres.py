@@ -217,8 +217,8 @@ def test_concurrent_activations_leave_one_consistent_active_version(policy_db):
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = [executor.submit(activate, version) for version in (first.version, second.version)]
-        # Locking the identity row serializes these operations. Unexpected database
-        # errors are surfaced by Future.result instead of being treated as success.
+        # The transaction-scoped policy identity advisory lock serializes these
+        # operations. Unexpected database errors surface through Future.result.
         activated = [future.result(timeout=10) for future in futures]
     with sessions() as db:
         rows = list_policy_versions(db, tenant_id="tenant-activation", policy_id="activation")

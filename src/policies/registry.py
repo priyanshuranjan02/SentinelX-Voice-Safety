@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -31,6 +31,19 @@ def _normalize_identifier(value: str, field: str) -> str:
     if not normalized:
         raise ValueError(f"{field} is required")
     return normalized
+
+
+def _lock_policy_identity(db: Session, tenant_id: str, policy_id: str) -> None:
+    """Serialize lifecycle operations without requiring UPDATE on identities.
+
+    Length framing avoids ambiguous concatenations. Hash collisions only add
+    serialization; they never determine policy identity or authorization.
+    """
+    key = f"policy-registry:{len(tenant_id)}:{tenant_id}:{len(policy_id)}:{policy_id}"
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": key},
+    )
 
 
 def _definition(row: PolicyVersion) -> PolicyDefinition:
@@ -67,6 +80,8 @@ def create_policy_draft(
     owner_id = _normalize_identifier(owner_id, "owner_id")
     policy_id = _normalize_identifier(draft.policy_id, "policy_id")
 
+    _lock_policy_identity(db, tenant_id, policy_id)
+
     db.execute(
         pg_insert(PolicyIdentity)
         .values(tenant_id=tenant_id, policy_id=policy_id, owner_id=owner_id)
@@ -75,7 +90,6 @@ def create_policy_draft(
     identity = db.scalar(
         select(PolicyIdentity)
         .where(PolicyIdentity.tenant_id == tenant_id, PolicyIdentity.policy_id == policy_id)
-        .with_for_update()
     )
     if identity is None:
         raise PolicyRegistryError("policy identity could not be created")
@@ -136,10 +150,10 @@ def activate_policy_version(
     if approved_at > now or effective_at > now or effective_at < approved_at:
         raise ValueError("approval and effective timestamps must be valid for an immediate activation")
 
+    _lock_policy_identity(db, tenant_id, policy_id)
     identity = db.scalar(
         select(PolicyIdentity)
         .where(PolicyIdentity.tenant_id == tenant_id, PolicyIdentity.policy_id == policy_id)
-        .with_for_update()
     )
     if identity is None:
         raise PolicyNotFoundError("policy identity was not found for this tenant")
@@ -184,6 +198,7 @@ def retire_policy_version(
 ) -> PolicyDefinition:
     tenant_id = _normalize_identifier(tenant_id, "tenant_id")
     policy_id = _normalize_identifier(policy_id, "policy_id")
+    _lock_policy_identity(db, tenant_id, policy_id)
     row = db.scalar(
         select(PolicyVersion)
         .where(

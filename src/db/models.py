@@ -1100,6 +1100,7 @@ class OperatorAccessEvent(Base):
     """Append-only audit for trusted out-of-band membership and role changes."""
 
     __tablename__ = "operator_access_events"
+    __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
         ForeignKeyConstraint(
             ["tenant_id", "operator_id"],
@@ -1121,6 +1122,10 @@ class OperatorAccessEvent(Base):
             "length(btrim(change_reference)) > 0", name="ck_operator_access_events_reference_nonblank"
         ),
         Index("ix_operator_access_events_tenant_operator_created", "tenant_id", "operator_id", "created_at"),
+        # The provisioner has INSERT-only table access. Disabling implicit
+        # RETURNING avoids reading server-generated audit columns after INSERT;
+        # SQLAlchemy pre-fetches the serial primary-key sequence (USAGE only).
+        {"implicit_returning": False},
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -1134,6 +1139,34 @@ class OperatorAccessEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )
+
+
+class OperatorSession(Base):
+    """Server-side operator session; provider tokens are encrypted at rest."""
+
+    __tablename__ = "operator_sessions"
+    __table_args__ = (
+        CheckConstraint("length(cookie_hash) = 64", name="ck_operator_sessions_cookie_hash"),
+        CheckConstraint("length(csrf_hash) = 64", name="ck_operator_sessions_csrf_hash"),
+        Index("ix_operator_sessions_expiry", "expires_at"),
+    )
+
+    session_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    cookie_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    issuer: Mapped[str] = mapped_column(String(512), nullable=False)
+    subject: Mapped[str] = mapped_column(String(512), nullable=False)
+    workos_session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    access_token_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    refresh_token_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    csrf_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class IncidentServiceIdentity(Base):

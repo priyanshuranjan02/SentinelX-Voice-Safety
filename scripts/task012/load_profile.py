@@ -12,15 +12,15 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 
 from sqlalchemy import func, select, text
 
 from scripts.task012.common import (
-    Session, close_clients, database_snapshot, event_payload, post_json, redis_client, wait_for,
+    Session, close_clients, create_active_test_policy, database_snapshot, event_payload, post_json, producer_headers,
+    redis_client, wait_for,
 )
+from scripts.task012.safety import validate_task012_run_configuration
 from src.db.models import OutboxRecord, ProcessingReceipt
-from src.policies.registry import activate_policy_version, create_policy_draft
 from src.policies.templates import policy_templates
 
 
@@ -102,6 +102,10 @@ def main() -> None:
     parser.add_argument("--payload-bytes", type=int, default=512)
     parser.add_argument("--output")
     args = parser.parse_args()
+    validate_task012_run_configuration(
+        os.getenv("TASK012_API_URL", "http://127.0.0.1:58000"),
+        os.getenv("TASK012_REDIS_URL", "redis://localhost:56379/15"),
+    )
     if min(args.calls_per_day, args.segments_per_call, args.users, args.payload_bytes) <= 0:
         parser.error("calls, segments, users, and payload size must be positive")
     if args.duration_seconds <= 0 or args.burst_multiplier < 1:
@@ -115,17 +119,16 @@ def main() -> None:
         count = max(1, math.ceil(base_rate * args.duration_seconds))
     run_tag = f"t012load{uuid.uuid4().hex[:8]}"
     tenant = f"{run_tag}-tenant"
+    event_headers = producer_headers(tenant, "task012-agent", name="Task 012 load producer")
     policy_id = f"{run_tag}-policy"
-    with Session.begin() as db:
-        draft = create_policy_draft(
-            db, tenant_id=tenant, owner_id="task012-load-operator",
-            draft=policy_templates()[0].model_copy(update={"policy_id": policy_id}),
-        )
-        activate_policy_version(
-            db, tenant_id=tenant, policy_id=policy_id, version=draft.version,
-            approved_by="task012-load-reviewer", approval_reference=f"{run_tag}-approval",
-            approved_at=datetime.now(timezone.utc),
-        )
+    create_active_test_policy(
+        tenant_id=tenant,
+        policy_id=policy_id,
+        owner_id="task012-load-operator",
+        approved_by="task012-load-reviewer",
+        approval_reference=f"{run_tag}-approval",
+        draft=policy_templates()[0],
+    )
     text_value = "x" * args.payload_bytes
     bodies = [
         event_payload(
@@ -153,7 +156,7 @@ def main() -> None:
         attempts = 2 if args.profile == "duplicate" else 1
         results = []
         for _ in range(attempts):
-            results.append(post_json("/api/v1/events", bodies[index]))
+            results.append(post_json("/api/v1/events", bodies[index], headers=event_headers))
         with lock:
             for status, response, latency in results:
                 latencies.append(latency)

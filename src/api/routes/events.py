@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from redis.exceptions import RedisError
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -8,13 +9,97 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.db.models import Conversation, OutboxRecord, VoiceEvent
 from src.db.session import get_db
+from src.api.rate_limit import (
+    RateLimitExceeded,
+    RateLimitUnavailable,
+    consume_limit,
+)
+from src.core.config import settings
+from src.facts.credentials import (
+    CredentialConfigurationError,
+    ProducerAuthenticationError,
+    ProducerAuthorizationError,
+    authenticate_producer,
+)
 from src.schemas.events import CanonicalVoiceEvent, EventAccepted, VoiceEventIn
 
 router = APIRouter(prefix="/events", tags=["events"])
 
 
 @router.post("", response_model=EventAccepted, status_code=202)
-def ingest_event(payload: VoiceEventIn, db: Session = Depends(get_db)):
+def ingest_event(
+    payload: VoiceEventIn,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Accept a transcript only for the tenant/agent bound to its producer token."""
+    try:
+        redis_client = request.app.state.redis_client
+        # The socket peer is used directly; forwarded headers are deliberately not
+        # trusted here because no trusted-proxy configuration exists yet.
+        peer = request.client.host if request.client is not None else "unknown"
+        try:
+            consume_limit(
+                redis_client,
+                namespace="event-ip-minute",
+                identity=peer,
+                limit=settings.event_ingest_ip_requests_per_minute,
+            )
+        except RateLimitExceeded:
+            raise
+        except RateLimitUnavailable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Ingestion is temporarily unavailable",
+            ) from exc
+        producer = authenticate_producer(db, authorization)
+        if producer.tenant_id != payload.tenant_id or producer.agent_id != payload.agent_id:
+            raise ProducerAuthorizationError
+        try:
+            consume_limit(
+                redis_client,
+                namespace="event-credential-minute",
+                identity=producer.credential_id,
+                limit=settings.event_ingest_credential_requests_per_minute,
+            )
+        except RateLimitExceeded:
+            raise
+        except RateLimitUnavailable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Ingestion is temporarily unavailable",
+            ) from exc
+    except ProducerAuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid producer credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except ProducerAuthorizationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Producer is not authorized for the requested tenant and agent",
+        ) from exc
+    except CredentialConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Producer authentication is unavailable",
+        ) from exc
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Ingestion rate limit exceeded",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+    except (RedisError, OSError, AttributeError) as exc:
+        # Do not accept writes without the configured abuse-control dependency.
+        raise HTTPException(status_code=503, detail="Ingestion is temporarily unavailable") from exc
+
+    return _persist_event(payload, db)
+
+
+def _persist_event(payload: VoiceEventIn, db: Session) -> EventAccepted:
     existing = db.scalar(select(VoiceEvent).where(VoiceEvent.event_id == payload.event_id))
     if existing:
         return _resolve_duplicate(existing, payload)
@@ -68,7 +153,7 @@ def ingest_event(payload: VoiceEventIn, db: Session = Depends(get_db)):
                 VoiceEvent.conversation_id == payload.conversation_id,
             )
         ).one()
-        status = "incomplete" if maximum - minimum + 1 != count else "active"
+        conversation_status = "incomplete" if maximum - minimum + 1 != count else "active"
         # A completed state is reserved for an explicit lifecycle signal, which this
         # API version does not accept; transcript segments never set it.
         db.execute(
@@ -80,7 +165,7 @@ def ingest_event(payload: VoiceEventIn, db: Session = Depends(get_db)):
             .values(
                 status=case(
                     (Conversation.status == "completed", "completed"),
-                    else_=status,
+                    else_=conversation_status,
                 ),
                 first_sequence_no=minimum,
                 last_sequence_no=maximum,

@@ -1,25 +1,69 @@
 """Offline Alembic generation test; no database connection is used."""
 
+from contextlib import nullcontext
 from io import StringIO
 
 import pytest
+from pydantic import SecretStr
+from sqlalchemy.engine import make_url
 
 pytest.importorskip("alembic", reason="Alembic is required for offline migration generation")
-from alembic import command  # noqa: E402
+from alembic import command, context  # noqa: E402
 from alembic.config import Config  # noqa: E402
 
 
-def test_offline_upgrade_emits_fresh_schema_sql(monkeypatch):
+def _config():
+    config = Config("alembic.ini")
+    config.output_buffer = StringIO()
+    return config
+
+
+@pytest.mark.parametrize(
+    "configured_url",
+    [
+        None,
+        "postgresql+psycopg://sentinelx_runtime:secret@localhost/sentinelx",
+        "postgresql+psycopg://sentinelx_api:secret@localhost/sentinelx",
+        "postgresql+psycopg://sentinelx_admin:secret@localhost/sentinelx",
+        "sqlite:///sentinelx.db",
+    ],
+    ids=["missing-url", "runtime-role", "api-role", "admin-role", "non-postgresql"],
+)
+def test_offline_alembic_rejects_missing_or_wrong_identity_before_migrations(
+    monkeypatch, configured_url
+):
+    from src.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr(configured_url) if configured_url is not None else None,
+    )
+
+    def migrations_must_not_run():
+        raise AssertionError("context.run_migrations must not run for invalid configuration")
+
+    monkeypatch.setattr(context, "run_migrations", migrations_must_not_run)
+    with pytest.raises(RuntimeError, match="MIGRATION_DATABASE_URL"):
+        command.upgrade(_config(), "head", sql=True)
+
+
+def test_offline_alembic_accepts_migrator_and_runs_without_database_connection(monkeypatch):
+    from src.core.config import settings
     from src.db import migration_engine
 
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"),
+    )
     monkeypatch.setattr(
         migration_engine,
         "create_migration_engine",
         lambda: (_ for _ in ()).throw(AssertionError("offline mode must not create an engine")),
     )
-    config = Config("alembic.ini")
-    output = StringIO()
-    config.output_buffer = output
+    config = _config()
+    output = config.output_buffer
     command.upgrade(config, "head", sql=True)
     generated = output.getvalue()
     assert "CREATE TABLE voice_events" in generated
@@ -46,3 +90,180 @@ def test_offline_upgrade_emits_fresh_schema_sql(monkeypatch):
     assert "CREATE TABLE conversation_evaluation_replay_facts" in generated
     assert "trg_conversation_evaluation_replays_append_only" in generated
     assert "0008_fact_evaluation_replay" in generated
+
+
+@pytest.mark.parametrize("username", ["sentinelx_runtime", "sentinelx_api", "sentinelx_admin"])
+def test_injected_online_connection_rejects_wrong_identity_before_migrations(monkeypatch, username):
+    from src.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"),
+    )
+    migration_executed = False
+
+    def migrations_must_not_run():
+        nonlocal migration_executed
+        migration_executed = True
+
+    monkeypatch.setattr(context, "run_migrations", migrations_must_not_run)
+    connection = _InjectedConnection(
+        f"postgresql+psycopg://{username}:secret@localhost/sentinelx"
+    )
+    config = _config()
+    config.attributes["connection"] = connection
+
+    with pytest.raises(RuntimeError, match="Alembic connection must use PostgreSQL role"):
+        command.upgrade(config, "head")
+    assert not migration_executed
+
+
+def test_injected_online_connection_requires_explicit_migration_url(monkeypatch):
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "migration_database_url", None)
+    config = _config()
+    config.attributes["connection"] = _InjectedConnection(
+        "postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"
+    )
+
+    with pytest.raises(RuntimeError, match="MIGRATION_DATABASE_URL"):
+        command.upgrade(config, "head")
+
+
+def test_injected_online_connection_accepts_migrator_and_runs_migrations(monkeypatch):
+    from src.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"),
+    )
+    calls = {"configured": False, "migrations": False}
+    monkeypatch.setattr(context, "configure", lambda **_kwargs: calls.__setitem__("configured", True))
+    monkeypatch.setattr(context, "begin_transaction", nullcontext)
+    monkeypatch.setattr(context, "run_migrations", lambda: calls.__setitem__("migrations", True))
+    config = _config()
+    config.attributes["connection"] = _InjectedConnection(
+        "postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx",
+        actual_role="sentinelx_migrator",
+    )
+
+    command.upgrade(config, "head")
+
+    assert calls == {"configured": True, "migrations": True}
+
+
+@pytest.mark.parametrize("actual_role", ["sentinelx_admin", "sentinelx_runtime"])
+def test_injected_online_connection_rejects_mismatched_authenticated_role_before_migrations(
+    monkeypatch, actual_role
+):
+    from src.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"),
+    )
+    migrations_called = False
+
+    def migrations_must_not_run():
+        nonlocal migrations_called
+        migrations_called = True
+
+    monkeypatch.setattr(context, "run_migrations", migrations_must_not_run)
+    config = _config()
+    config.attributes["connection"] = _InjectedConnection(
+        "postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx",
+        actual_role=actual_role,
+    )
+
+    with pytest.raises(RuntimeError, match="must authenticate as PostgreSQL role"):
+        command.upgrade(config, "head")
+    assert not migrations_called
+
+
+def test_injected_online_connection_identity_query_failure_fails_closed(monkeypatch):
+    from src.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"),
+    )
+    migrations_called = False
+
+    def migrations_must_not_run():
+        nonlocal migrations_called
+        migrations_called = True
+
+    monkeypatch.setattr(context, "run_migrations", migrations_must_not_run)
+    config = _config()
+    config.attributes["connection"] = _InjectedConnection(
+        "postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx",
+        query_error=RuntimeError("sensitive database details"),
+    )
+
+    with pytest.raises(RuntimeError, match="Unable to verify authenticated PostgreSQL role"):
+        command.upgrade(config, "head")
+    assert not migrations_called
+
+
+def test_injected_online_connection_identity_query_without_row_fails_closed(monkeypatch):
+    from src.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"),
+    )
+    migrations_called = False
+
+    def migrations_must_not_run():
+        nonlocal migrations_called
+        migrations_called = True
+
+    monkeypatch.setattr(context, "run_migrations", migrations_must_not_run)
+    config = _config()
+    config.attributes["connection"] = _InjectedConnection(
+        "postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx",
+        result_error=RuntimeError("no row returned"),
+    )
+
+    with pytest.raises(RuntimeError, match="Unable to verify authenticated PostgreSQL role"):
+        command.upgrade(config, "head")
+    assert not migrations_called
+
+
+class _InjectedEngine:
+    def __init__(self, url):
+        self.url = make_url(url)
+
+
+class _InjectedConnection:
+    def __init__(self, url, *, actual_role=None, query_error=None, result_error=None):
+        self.engine = _InjectedEngine(url)
+        self.actual_role = actual_role or self.engine.url.username
+        self.query_error = query_error
+        self.result_error = result_error
+
+    def get_transaction(self):
+        return None
+
+    def execute(self, statement):
+        assert str(statement) == "SELECT current_user"
+        if self.query_error is not None:
+            raise self.query_error
+        return _InjectedResult(self.actual_role, self.result_error)
+
+
+class _InjectedResult:
+    def __init__(self, role, result_error=None):
+        self.role = role
+        self.result_error = result_error
+
+    def scalar_one(self):
+        if self.result_error is not None:
+            raise self.result_error
+        return self.role

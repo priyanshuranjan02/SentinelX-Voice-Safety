@@ -2,6 +2,7 @@
 
 run:
 	@test -f .env || cp .env.example .env
+	@python3 scripts/check_local_setup.py
 	docker compose up --build
 
 demo:

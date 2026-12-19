@@ -67,6 +67,8 @@ def test_application_lifespan_closes_managed_redis_and_database(monkeypatch):
     disposed = []
     monkeypatch.setattr(main_module, "create_redis_client", lambda: redis_client)
     monkeypatch.setattr(main_module, "engine", SimpleNamespace(dispose=lambda: disposed.append(True)))
+    monkeypatch.setattr(main_module.settings, "require_safe_runtime_role", False)
+    monkeypatch.setattr(main_module, "require_api_producer_authentication", lambda: None)
     app = FastAPI()
 
     async def run_lifespan():
@@ -76,3 +78,44 @@ def test_application_lifespan_closes_managed_redis_and_database(monkeypatch):
     asyncio.run(run_lifespan())
     assert redis_client.closed
     assert disposed == [True]
+
+
+def test_startup_uses_api_role_preflight(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main_module, "require_api_producer_authentication", lambda: None)
+    monkeypatch.setattr(
+        main_module, "preflight_runtime_database",
+        lambda *, expected_role: calls.append(expected_role),
+    )
+    redis_client = FakeRedis()
+    redis_client.close = lambda: None
+    monkeypatch.setattr(main_module, "create_redis_client", lambda: redis_client)
+
+    async def run():
+        async with main_module.lifespan(FastAPI()):
+            pass
+
+    asyncio.run(run())
+    assert calls == ["sentinelx_api"]
+
+
+def test_startup_refuses_to_initialize_services_when_role_preflight_fails(monkeypatch):
+    from src.operators.access import UnsafeRuntimeDatabaseRole
+
+    redis_created = []
+    monkeypatch.setattr(main_module, "require_api_producer_authentication", lambda: None)
+
+    def reject(*, expected_role):
+        assert expected_role == "sentinelx_api"
+        raise UnsafeRuntimeDatabaseRole("missing protected table")
+
+    monkeypatch.setattr(main_module, "preflight_runtime_database", reject)
+    monkeypatch.setattr(main_module, "create_redis_client", lambda: redis_created.append(True))
+
+    async def run():
+        async with main_module.lifespan(FastAPI()):
+            raise AssertionError("startup unexpectedly yielded")
+
+    with pytest.raises(UnsafeRuntimeDatabaseRole, match="missing protected table"):
+        asyncio.run(run())
+    assert redis_created == []

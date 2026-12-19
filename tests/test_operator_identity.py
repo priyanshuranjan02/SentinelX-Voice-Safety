@@ -3,6 +3,7 @@
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from src.core.config import settings
 
 from src.operators.identity import (
     OperatorAuthenticationError,
@@ -34,6 +35,11 @@ def _client(verifier=None):
         return {"issuer": principal.issuer, "subject": principal.subject}
 
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def enabled_auth_for_tests(monkeypatch):
+    monkeypatch.setattr(settings, "operator_auth_enabled", True)
 
 
 def test_missing_operator_credentials_are_rejected():
@@ -97,3 +103,11 @@ def test_verifier_must_return_a_validated_operator_principal():
     )
 
     assert response.status_code == 503
+
+
+def test_disabled_auth_rejects_even_when_verifier_is_installed(monkeypatch):
+    monkeypatch.setattr(settings, "operator_auth_enabled", False)
+    verifier = FakeVerifier(OperatorPrincipal(issuer="https://issuer.example", subject="user-17"))
+    response = _client(verifier).get("/protected", headers={"Authorization": "Bearer token"})
+    assert response.status_code == 503
+    assert verifier.received_tokens == []

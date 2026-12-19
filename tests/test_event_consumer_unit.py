@@ -51,11 +51,40 @@ def test_database_failure_leaves_message_pending_without_ack(monkeypatch):
     assert counters.retry_attempts == 1
 
 
+def test_dead_letter_stream_is_not_trimmed(monkeypatch):
+    class DeadLetterRedis(FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.append_options = None
+
+        def xadd(self, stream, fields, **kwargs):
+            self.append_options = (stream, fields, kwargs)
+            return "2-0"
+
+    client = DeadLetterRedis()
+    outcome = SimpleNamespace(
+        dead_letter={"event_id": "bad-event"}, duplicate=False,
+        completed_evaluation_count=0, pending_evaluation_count=0,
+        failed_evaluation_count=0, evaluation_count=0, pending_evaluation=False,
+    )
+    monkeypatch.setattr(event_consumer, "process_message", lambda *_args: outcome)
+    event_consumer._process_and_ack(
+        client, None, "1-0", {"event_id": "bad-event"}, event_consumer.ConsumerCounters()
+    )
+    assert client.append_options == (
+        event_consumer.settings.consumer_dead_letter_stream,
+        {"event_id": "bad-event"},
+        {},
+    )
+    assert client.acked == ["1-0"]
+
+
 def test_shutdown_stops_polling_and_closes_managed_redis(monkeypatch):
     stop = Event()
     client = FakeRedis()
     disposed = []
     monkeypatch.setattr(event_consumer, "create_redis_client", lambda: client)
+    monkeypatch.setattr(event_consumer, "preflight_runtime_database", lambda: None)
     monkeypatch.setattr(event_consumer, "engine", SimpleNamespace(dispose=lambda: disposed.append(True)))
     monkeypatch.setattr(event_consumer, "recover_pending", lambda *_args, **_kwargs: "0-0")
 
@@ -75,6 +104,7 @@ def test_redis_poll_outage_retries_with_backoff(monkeypatch):
     disposed = []
     attempts = []
     monkeypatch.setattr(event_consumer, "create_redis_client", lambda: client)
+    monkeypatch.setattr(event_consumer, "preflight_runtime_database", lambda: None)
     monkeypatch.setattr(event_consumer, "engine", SimpleNamespace(dispose=lambda: disposed.append(True)))
     monkeypatch.setattr(event_consumer, "recover_pending", lambda *_args, **_kwargs: "0-0")
     monkeypatch.setattr(event_consumer, "retry_delay", lambda _attempt: 0)
@@ -174,6 +204,7 @@ def test_shutdown_overrun_logs_after_current_operation_finishes(monkeypatch, cap
 
     monkeypatch.setattr(event_consumer.signal, "signal", fake_signal)
     monkeypatch.setattr(event_consumer, "create_redis_client", lambda: client)
+    monkeypatch.setattr(event_consumer, "preflight_runtime_database", lambda: None)
     monkeypatch.setattr(event_consumer, "engine", SimpleNamespace(dispose=lambda: disposed.append(True)))
     monkeypatch.setattr(event_consumer, "recover_pending", lambda *_args, **_kwargs: "0-0")
     monkeypatch.setattr(event_consumer.settings, "consumer_shutdown_timeout_seconds", 0.001)

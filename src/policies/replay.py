@@ -26,7 +26,7 @@ from src.policies.fact_mapping import (
     map_fact_claim,
     potential_fact_names,
 )
-from src.policies.registry import _definition
+from src.policies.registry import _definition, _lock_policy_identity
 from src.schemas.events import EvidenceReference, make_evidence_reference
 from src.schemas.facts import FactType, StructuredFactIn
 from src.schemas.policies import EvaluationRequest, EvidenceEvent, FactName, StructuredFact
@@ -223,12 +223,16 @@ def replay_conversation_policy(
             if conversation is None:
                 raise ReplayInputError("conversation was not found")
 
+            # Serialize with draft activation/retirement using the registry's
+            # transaction lock. A row lock here would require UPDATE on this
+            # immutable policy table from the runtime role.
+            _lock_policy_identity(db, tenant_id, policy_id)
             policy_row = db.scalar(
                 select(PolicyVersion).where(
                     PolicyVersion.tenant_id == tenant_id,
                     PolicyVersion.policy_id == policy_id,
                     PolicyVersion.version == policy_version,
-                ).with_for_update(read=True)
+                )
             )
             if policy_row is None:
                 raise ReplayInputError("policy version was not found for this tenant")

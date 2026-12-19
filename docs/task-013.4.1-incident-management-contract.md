@@ -1,6 +1,6 @@
 # SentinelX Task 013.4.1 — Incident Management Contract
 
-**Status:** Accepted design baseline. Identity/authorization and the gated incident persistence/API subset are implemented in migrations 0011–0012; policy-dependent and deployment-gated operations remain unavailable.
+**Status:** Accepted design baseline. Identity/authorization and the gated incident persistence/API subset are implemented in migrations 0011–0014; policy-dependent and deployment-gated operations remain unavailable. WorkOS session code exists but is disabled by default and not verified against an external WorkOS environment.
 **Contract baseline:** Task 013.4.0, refined by the eight required corrections in the Task 013.4.1 prompt.
 **Implementation gate:** Product/Operations and identity/deployment decisions in the decision register remain pending unless explicitly identified as a task-directed contract rule.
 
@@ -16,8 +16,8 @@ Repository inspection confirms the following current boundaries:
 - `RiskScoreSnapshot` is immutable and target-specific. It carries model/version and approval identity, scoring fields, review flags, and an input fingerprint. Risk scores are operational prioritization indices, not probabilities.
 - `RiskGenerationJob` is durable and version-pinned. A pending job whose pinned approval is invalidated by revocation becomes terminal `mapping_review` with `model_revoked`; existing snapshots remain historical records.
 - Cases cannot contain both finding types under the current correlation key. An incident may link cases of different finding types, but incident scoring must not combine those case snapshots or invent cross-tier precedence.
-- The current API has event, producer-authenticated fact, and health routes. Producer credentials do not authenticate operators. There is no operator identity, tenant-membership, or incident authorization implementation.
-- Tenant IDs are strings; there is no tenant registry table. At contract inspection the migration head was `0010_risk_scoring`; implementation has since added revisions `0011_operator_identity` and `0012_incident_persistence`.
+- The current API has producer-authenticated event/fact, health, operator-session, and gated incident routes. Operator token verification remains provider-neutral and fail-closed. WorkOS session routes are disabled by default until full server configuration is supplied; provisioned membership, role checks, transaction-local tenant context, RLS, and incident authorization remain authoritative.
+- Tenant IDs are strings; there is no tenant registry table. At contract inspection the migration head was `0010_risk_scoring`; implementation has since added revisions `0011_operator_identity`, `0012_incident_persistence`, and `0013_access_event_update_guard`.
 
 The 013.4.0 baseline decisions retained here are: incidents are work items distinct from findings and risk snapshots; v1 creation is operator initiated; incidents require finding-case provenance; case links are explicit; cases can recur without automatically reopening incidents; incident events and notes are append-only; incident mutations are tenant scoped and versioned; and no Redis incident consumer or microservice is introduced.
 
@@ -172,7 +172,7 @@ No silent tenant-scope bypass is allowed. A worker must identify itself, verify 
 
 ### Deployment prerequisites
 
-The current Compose configuration uses one database credential for application services and migrations; it does not meet this separation. Before incident APIs are enabled, deployment must create/rotate distinct least-privilege roles, configure the runtime DSN, apply RLS policies through migrations, validate `FORCE ROW LEVEL SECURITY` under the runtime role, and test connection-pool transaction-local context cleanup. These are explicit deployment gates, not current capabilities.
+Compose separates the Alembic migration credential from the application runtime credential, and the trusted provisioning CLI has its own URL. API uses `sentinelx_api`; workers use `sentinelx_runtime`, and only the API role has operator-session access. Production must provision these roles in its secret manager, verify ownership/grants under the actual runtime identities, and test FORCE RLS plus transaction-local context cleanup. Local Compose configuration is not evidence of production role readiness.
 
 Custom PostgreSQL settings are context markers, not cryptographic identity. They must only be set by the validated application/service dependency; SQL injection prevention, least privilege, and parameterized queries remain required.
 
@@ -213,7 +213,7 @@ All tenant-owned references use composite FKs containing `tenant_id`, with `ON D
 
 Indexes: `(tenant_id, status, updated_at)` for backlogs; `(tenant_id, assignee_operator_id, status, updated_at)` for responder queues; `(tenant_id, incident_id, created_at, id)` for event timeline; active-link partial unique index on `(tenant_id, case_id)`; link-history lookup `(tenant_id, incident_id, linked_at)`; role lookup `(tenant_id, operator_id, role, revoked_at)`.
 
-No hard deletes or cascading deletes for incident audit data. Retention, legal deletion, and note redaction remain pending. Revisions `0011_operator_identity` and `0012_incident_persistence` were added after `0010_risk_scoring`; existing revisions `0001`–`0010` remain unchanged. Incident history migrations are forward-only.
+No hard deletes or cascading deletes for incident audit data. Retention, legal deletion, and note redaction remain pending. Revisions `0011`–`0013` were added after `0010_risk_scoring`; existing revisions `0001`–`0010` remain unchanged. Incident history migrations are forward-only; `0013` has a reversible trigger-only downgrade that removes its UPDATE guard while retaining the existing DELETE guard.
 
 ## 12. API and authorization matrix
 
@@ -268,13 +268,13 @@ No external Product/Operations, Security, Legal, or identity-provider approval w
 | Priority code taxonomy | Nullable/unassigned by default; manually set only after code semantics are approved; no score mapping | Product/Operations | Pending | Blocks priority assignment; does not block creating an unprioritized incident |
 | Resolution and closure reason taxonomy | Require reason plus explanation; evidence references when remediation/verification is claimed | Product/Operations and Compliance | Pending | Blocks resolution/closure API enum finalization |
 | Notes size, retention, redaction, and legal deletion | Bounded append-only notes; no hard delete; define redaction/retention policy before production | Legal/Privacy and Security | Pending | Blocks production note retention policy |
-| RLS deployment prerequisites | Separate migration/runtime roles; runtime no ownership/BYPASSRLS; FORCE RLS; validated transaction-local tenant context | Platform/Security | Pending operational validation; design requirement adopted | Blocks production API deployment until roles/policies are tested |
+| RLS deployment prerequisites | Separate migration, API, and worker runtime roles; API/runtime no ownership/BYPASSRLS; FORCE RLS; validated transaction-local tenant context | Platform/Security | Pending operational validation; design requirement adopted | Blocks production API deployment until roles/policies are tested |
 | Team/queue requirements and operational SLAs | Single assignee and unassigned queue; defer teams; define targets and business-hours semantics separately | Operations | Pending | Blocks team routing and SLA claims; single assignee can be implemented after authorization |
 | Automatic incident creation/routing | Deferred; no threshold or implicit creation | Product/Operations | Deferred | Requires separately approved, versioned routing policy and durable job design |
 
 ## 16. Implementation milestones
 
-1. **013.4.2 — Decision closure and operator identity:** resolve the blocking identity, membership, role, RLS, and reason-taxonomy decisions; implement operator authentication and tenant authorization before incident routes.
+1. **013.4.2 — Decision closure and operator identity:** verify the WorkOS verifier/session against an approved staging environment before enabling live operator login, then close remaining reason-taxonomy decisions. Provider-neutral membership, role, RLS, and incident authorization remain authoritative.
 2. **013.4.3 — Persistence and mutation service:** add new revisions after 0010, tenant-safe tables/FKs, actor checks, RLS, active-link invariant, append-only history, idempotency, and versioned command service.
 3. **013.4.4 — Authenticated incident API:** implement list/detail/events and named actions with the role matrix, expected-version behavior, and live tenant-isolation tests under the runtime DB role.
 4. **013.4.5 — Operations metrics and retention controls:** implement approved timing/backlog metrics and note retention/redaction policy.

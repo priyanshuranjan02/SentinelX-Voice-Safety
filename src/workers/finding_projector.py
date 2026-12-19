@@ -7,6 +7,7 @@ import signal
 import threading
 
 from src.db.session import SessionLocal, engine
+from src.db.runtime_preflight import preflight_runtime_database
 from src.findings.service import project_pending_batch
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ def run_worker(
 
 
 def main() -> None:
+    preflight_runtime_database()
     logging.basicConfig(level=logging.INFO)
     stop_event = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_args: stop_event.set())

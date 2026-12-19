@@ -11,21 +11,21 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from scripts.task012.common import (
-    Session, close_clients, database_snapshot, event_payload, post_json,
+    API_URL, Session, close_clients, create_active_test_policy, database_snapshot, event_payload, post_json, producer_headers,
     redis_client, wait_for,
 )
+from scripts.task012.safety import validate_task012_run_configuration
 from src.db.models import (
     ConversationEvaluationReplay, ConversationEvaluationReplayFact,
     EvaluationRun, OutboxRecord, ProcessingReceipt, StructuredFactRecord, VoiceEvent,
 )
-from src.facts.credentials import issue_producer_credential
-from src.policies.registry import activate_policy_version, create_policy_draft
 from src.policies.replay import replay_conversation_policy
 from src.policies.templates import policy_templates
 from src.schemas.events import make_evidence_reference
 
 
 def main() -> None:
+    validate_task012_run_configuration(API_URL, os.getenv("TASK012_REDIS_URL", "redis://localhost:56379/15"))
     prefix = f"t012{uuid.uuid4().hex[:10]}"
     tenant, conversation, agent = f"{prefix}-tenant", f"{prefix}-conversation", "task012-agent"
     policy_id = f"{prefix}-policy"
@@ -36,24 +36,18 @@ def main() -> None:
         event_payload(event_ids[i], tenant, conversation, i + 1, texts[i], first_time + timedelta(seconds=i))
         for i in range(2)
     ]
-    pepper = bytes.fromhex(os.environ.get(
-        "TASK012_CREDENTIAL_PEPPER",
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    ))
+    draft = create_active_test_policy(
+        tenant_id=tenant,
+        policy_id=policy_id,
+        owner_id="task012-operator",
+        approved_by="task012-reviewer",
+        approval_reference=f"{prefix}-approval",
+        draft=policy_templates()[0],
+    )
 
-    with Session.begin() as db:
-        draft = create_policy_draft(
-            db, tenant_id=tenant, owner_id="task012-operator",
-            draft=policy_templates()[0].model_copy(update={"policy_id": policy_id}),
-        )
-        activate_policy_version(
-            db, tenant_id=tenant, policy_id=policy_id, version=draft.version,
-            approved_by="task012-reviewer", approval_reference=f"{prefix}-approval",
-            approved_at=datetime.now(timezone.utc),
-        )
-
+    headers = producer_headers(tenant, agent, name="Task 012 smoke producer")
     for event in events:
-        status, body, _latency = post_json("/api/v1/events", event)
+        status, body, _latency = post_json("/api/v1/events", event, headers=headers)
         assert status == 202 and body["status"] == "accepted", (status, body)
 
     wait_for(
@@ -75,11 +69,6 @@ def main() -> None:
     }
     assert stream_event_ids == set(event_ids), stream_event_ids
 
-    with Session() as db:
-        credential = issue_producer_credential(
-            db, tenant_id=tenant, agent_id=agent, name="Task 012 smoke producer", pepper=pepper
-        )
-    headers = {"Authorization": f"Bearer {credential.token}"}
     fact_bodies = [
         {
             "fact_id": f"{prefix}-identity", "schema_version": 1, "tenant_id": tenant,

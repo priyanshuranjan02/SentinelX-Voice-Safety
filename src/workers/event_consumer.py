@@ -29,6 +29,7 @@ from src.db.models import (
     ProcessingReceipt,
     VoiceEvent,
 )
+from src.db.runtime_preflight import preflight_runtime_database
 from src.db.session import SessionLocal, engine
 from src.policies.processing import evaluate_receipt
 from src.schemas.events import CanonicalVoiceEvent
@@ -391,8 +392,6 @@ def _process_and_ack(
             client.xadd(
                 settings.consumer_dead_letter_stream,
                 outcome.dead_letter,
-                maxlen=settings.redis_stream_maxlen,
-                approximate=True,
             )
         except Exception:
             counters.add(processing_failures=1, retry_attempts=1)
@@ -571,6 +570,7 @@ def main(
     session_factory: sessionmaker = SessionLocal,
     install_signals: bool = True,
 ) -> None:
+    preflight_runtime_database()
     stop_event = stop_event or threading.Event()
     consumer_name = settings.consumer_name or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     client = redis_client or create_redis_client()

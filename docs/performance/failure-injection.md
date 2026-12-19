@@ -1,11 +1,18 @@
 # Task 012 failure-injection runbook
 
-The `scripts.task012.failure_injection` runner exercises only the dedicated Compose project `sentinelx-task012`. Its preflight rejects other project names and confirms that the migration URL targets `sentinelx_test`. The isolated project uses a separate named PostgreSQL volume and Redis DB 15. It never calls `down -v` or removes persistent data.
+The `scripts.task012.failure_injection` runner exercises only the dedicated Compose project `sentinelx-task012`. Its preflight checks the merged Compose `MIGRATION_DATABASE_URL`, runtime URLs, and Task 012 API, Redis, API-role, runtime, credential-issuer, and policy-admin URLs before it stops any service. Every database URL must use its expected PostgreSQL role, the same local `sentinelx_test` database, and an explicit `TASK012_DISPOSABLE_TARGET=sentinelx_test` acknowledgement. Host execution accepts only loopback API/Redis endpoints on `TASK012_API_PORT`/`TASK012_REDIS_PORT` (defaults 58000/56379); Compose execution accepts only the internal `api:8000` and `redis:6379` endpoints. Redis must use DB 15. These hostname and port checks cannot identify an SSH tunnel or other port-forward behind a loopback address. Before destructive failure-injection runs, independently verify the API, Redis, database, Compose project, and volume identities. The acknowledgement and URL checks do not prove that a local volume is disposable. The runner never calls `down -v` or removes persistent data.
 
 Run `docker compose ... up --build -d` as described in [benchmark-plan.md](benchmark-plan.md), then invoke:
 
 ```sh
-TASK012_API_URL=http://127.0.0.1:58000 TASK012_DATABASE_URL=postgresql+psycopg://sentinelx:sentinelx@localhost:55432/sentinelx_test TASK012_REDIS_URL=redis://localhost:56379/15 \
+TASK012_DISPOSABLE_TARGET=sentinelx_test \
+TASK012_API_URL=http://127.0.0.1:58000 \
+TASK012_DATABASE_URL=${TASK012_DATABASE_URL:?Set runtime-role URL for sentinelx_test} \
+TASK012_API_DATABASE_URL=${TASK012_API_DATABASE_URL:?Set API-role URL for sentinelx_test} \
+TASK012_POLICY_ADMIN_DATABASE_URL=${TASK012_POLICY_ADMIN_DATABASE_URL:?Set policy-admin URL for sentinelx_test} \
+TASK012_CREDENTIAL_ISSUER_DATABASE_URL=${TASK012_CREDENTIAL_ISSUER_DATABASE_URL:?Set issuer URL for sentinelx_test} \
+TASK012_CREDENTIAL_PEPPER=${TASK012_CREDENTIAL_PEPPER:?Set a unique test-only 256-bit hex pepper} \
+TASK012_REDIS_URL=redis://localhost:56379/15 \
   .venv/bin/python -m scripts.task012.failure_injection --scenario all
 ```
 
