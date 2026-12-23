@@ -6,7 +6,7 @@ import os
 from threading import Barrier
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import DBAPIError
 
 from test_finding_persistence_postgres import isolated_database, _ensure_conversation, _ensure_policy
@@ -267,6 +267,14 @@ def test_incident_metrics_are_tenant_scoped_and_use_explicit_utc_window():
         context = _prepare(sessions, case_ids=(1,))
         with sessions.begin() as db:
             _tenant(db)
+
+            # The database makes created_at immutable after insertion.
+            @event.listens_for(db, "before_flush")
+            def set_incident_time(session, _flush_context, _instances):
+                for row in session.new:
+                    if isinstance(row, Incident):
+                        row.created_at = datetime(2026, 12, 5, tzinfo=timezone.utc)
+
             create_incident(db, context=context, case_id=1, idempotency_key="metrics-create")
         with sessions.begin() as db:
             _tenant(db)

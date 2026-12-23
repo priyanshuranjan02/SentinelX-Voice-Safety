@@ -504,8 +504,17 @@ def test_concurrent_workers_do_not_duplicate_occurrence_snapshot(risk_sessions, 
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda _: worker(), range(2)))
-    assert sum(done for done, _ in results) == 1, results
+    assert all(failed == 0 for _, failed in results), results
     with risk_sessions() as db:
+        statuses = db.scalars(select(RiskGenerationJob.status).where(
+            RiskGenerationJob.occurrence_id == occurrence.occurrence_id
+        )).all()
+        assert statuses == ["completed"]
+        # The second worker may also complete the follow-up case job.
+        completed = db.scalar(select(func.count()).select_from(RiskGenerationJob).where(
+            RiskGenerationJob.status == "completed"
+        ))
+        assert sum(done for done, _ in results) == completed, results
         assert db.scalar(select(func.count()).select_from(RiskScoreSnapshot).where(
             RiskScoreSnapshot.occurrence_id == occurrence.occurrence_id
         )) == 1

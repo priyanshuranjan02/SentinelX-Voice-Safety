@@ -1,0 +1,98 @@
+name: Security scans
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        lock: [requirements-runtime.lock, requirements.lock]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit pinned dependencies (all known advisories block)
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/python" -m pip install --only-binary=:all: pip-audit==2.10.1
+          "$RUNNER_TEMP/audit/bin/pip-audit" --version
+          "$RUNNER_TEMP/audit/bin/pip-audit" --strict --disable-pip --no-deps -r "${{ matrix.lock }}"
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit frontend lockfile (high and critical block)
+        run: |
+          if [[ ! -e frontend/package.json && ! -e frontend/package-lock.json ]]; then
+            echo "::notice::Skipping frontend audit because both frontend manifests are absent."
+            exit 0
+          fi
+          if [[ ! -f frontend/package.json || ! -f frontend/package-lock.json ]]; then
+            echo "::error::Frontend audit requires both frontend/package.json and frontend/package-lock.json."
+            exit 1
+          fi
+          cd frontend
+          node --version
+          npm --version
+          npm ci --ignore-scripts --no-audit --registry=https://registry.npmjs.org
+          npm audit --audit-level=high --ignore-scripts --registry=https://registry.npmjs.org
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and identify the application image
+        id: build
+        run: |
+          docker build --pull --tag "sentinelx:$GITHUB_SHA" .
+          image_id=$(docker image inspect --format '{{.Id}}' "sentinelx:$GITHUB_SHA")
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\nimage_id=%s\n' "$GITHUB_SHA" "$image_id" > "$RUNNER_TEMP/image.txt"
+          sha256sum Dockerfile requirements-runtime.lock >> "$RUNNER_TEMP/image.txt"
+      - name: Scan application image (high and critical block)
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: docker:${{ steps.build.outputs.image_id }}
+          grype-version: v0.124.0
+          fail-build: 'true'
+          only-fixed: 'false'
+          severity-cutoff: high
+          output-format: json
+          output-file: ${{ runner.temp }}/grype.json
+      - name: Check the report and summarize blocking findings
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          jq -e '.matches | type == "array"' "$RUNNER_TEMP/grype.json" > /dev/null
+          jq -r '.matches[] | select(.vulnerability.severity == "High" or .vulnerability.severity == "Critical")
+            | [.vulnerability.severity, .vulnerability.id, .artifact.name, .artifact.version,
+               ((.vulnerability.fix.versions // []) | join(", "))] | @tsv' "$RUNNER_TEMP/grype.json"
+      - name: Retain image identity and available scan evidence
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grype-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/image.txt
+            ${{ runner.temp }}/grype.json
+          if-no-files-found: error
+          retention-days: 30
