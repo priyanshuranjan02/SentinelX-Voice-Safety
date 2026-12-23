@@ -1,4 +1,10 @@
-FROM python:3.12.8-slim
+FROM python:3.12.16-slim-trixie
+
+# Apply available Debian fixes before installing the application.
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
