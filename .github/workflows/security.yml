@@ -39,9 +39,13 @@ jobs:
           persist-credentials: false
       - name: Audit frontend lockfile (high and critical block)
         run: |
-          if [[ ! -f frontend/package.json || ! -f frontend/package-lock.json ]]; then
-            echo "::notice::Skipping frontend audit because frontend/package.json or frontend/package-lock.json is missing."
+          if [[ ! -e frontend/package.json && ! -e frontend/package-lock.json ]]; then
+            echo "::notice::Skipping frontend audit because both frontend manifests are absent."
             exit 0
+          fi
+          if [[ ! -f frontend/package.json || ! -f frontend/package-lock.json ]]; then
+            echo "::error::Frontend audit requires both frontend/package.json and frontend/package-lock.json."
+            exit 1
           fi
           cd frontend
           node --version
