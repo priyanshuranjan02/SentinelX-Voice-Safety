@@ -38,11 +38,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Audit frontend lockfile (high and critical block)
-        working-directory: frontend
         run: |
+          if [[ ! -f frontend/package.json || ! -f frontend/package-lock.json ]]; then
+            echo "::notice::Skipping frontend audit because frontend/package.json or frontend/package-lock.json is missing."
+            exit 0
+          fi
+          cd frontend
           node --version
           npm --version
-          npm audit --package-lock-only --ignore-scripts --audit-level=high --registry=https://registry.npmjs.org
+          npm ci --ignore-scripts --no-audit --registry=https://registry.npmjs.org
+          npm audit --audit-level=high --ignore-scripts --registry=https://registry.npmjs.org
 
   image:
     runs-on: ubuntu-24.04
