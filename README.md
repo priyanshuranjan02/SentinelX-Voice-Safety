@@ -3,7 +3,7 @@
 Autonomous Voice Intelligence & Safety Verification Platform  
 Yubi Engineering Campus Challenge — Problem 4
 
-## Phase 1 foundation
+## Project foundation
 
 This repository starts with an event-driven modular monolith and a separately runnable outbox publisher. PostgreSQL is the source of truth; Redis Streams distributes accepted events to downstream workers.
 
@@ -25,7 +25,7 @@ On a machine with Docker Compose and Python 3 available, the reviewer workflow i
 make demo
 ```
 
-It builds and starts a uniquely named, isolated Compose project, applies Alembic migrations to a fresh `sentinelx_test` database, and runs the sample API → outbox → Redis Streams → consumer → structured-fact replay path. It prints a JSON success summary and exits nonzero on failure. It has a 180-second budget and removes only the containers, network, and project-labeled volumes created by that run. It does not connect to the persistent default `sentinelx` database. The final measured run completed in 23.814 seconds, including cleanup, with Docker image layers cached; cold image-pull time is not established. See the submission compliance and benchmark reports for configuration and limits.
+It builds and starts a uniquely named, isolated Compose project, applies Alembic migrations to a fresh `sentinelx_test` database, and runs the sample API → outbox → Redis Streams → consumer → structured-fact replay path. It prints a JSON success summary and exits nonzero on failure. It has a 180-second budget and removes only the containers, network, and project-labeled volumes created by that run. It does not connect to the persistent default `sentinelx` database. The historical measured run completed in 23.814 seconds, including cleanup, with Docker image layers cached; cold image-pull time is not established. See the submission compliance and benchmark reports for configuration and limits.
 
 To start the persistent local development stack instead:
 
@@ -37,7 +37,7 @@ For a fresh local database, configure separate migrator, runtime, and trusted pr
 
 ### SentinelX Control Center
 
-The frontend is located in `frontend/` and provides an operator-oriented interface for system overview, incidents, conversations, policy violations, risk intelligence, audit exploration and system health.
+The React Control Center lives in `frontend/` and provides an operator-oriented interface for system overview, incidents, conversations, policy violations, risk intelligence, audit exploration and system health. Demo data is illustrative. API mode is the default when `VITE_DEMO_MODE` is unset; set it to `true` explicitly to enable demo data.
 
 Prerequisites:
 
@@ -86,7 +86,7 @@ The frontend uses the following environment variables:
 | Variable | Purpose |
 |---|---|
 | `VITE_DEMO_MODE=true` | Enables clearly identified illustrative demo data |
-| `VITE_DEMO_MODE=false` | Disables illustrative operational data |
+| `VITE_DEMO_MODE=false` or unset | Uses API mode and disables illustrative operational data |
 | `VITE_API_BASE_URL` | FastAPI backend origin |
 
 Demo mode is intended for interface demonstration. Demo records are illustrative and must not be interpreted as actual SentinelX operational history.
@@ -97,7 +97,7 @@ The backend does not currently expose conversation, findings, risk intelligence 
 
 The frontend does not infer backend health from successful page loading. It uses backend health responses and displays dependency status only when supplied by the API.
 
-Operator authentication uses the backend WorkOS AuthKit session flow when explicitly enabled and correctly configured. Authentication is disabled by default and has not been verified against a live WorkOS tenant. Protected actions fail closed when an authenticated session is unavailable.
+Operator authentication uses the backend WorkOS AuthKit session flow when explicitly enabled and correctly configured. Authentication is disabled by default and has not been verified against a live WorkOS tenant. Enabling operator authentication requires a nonblank `OPERATOR_AUTH_AUDIENCE` matching the token’s `aud` claim. Production login remains blocked pending verified MFA assurance and live WorkOS staging validation. Protected actions fail closed when an authenticated session is unavailable.
 
 **Security:** Never place backend credentials, API secrets, database URLs or other private secrets in Vite environment variables. Variables prefixed with `VITE_` are exposed to the browser.
 

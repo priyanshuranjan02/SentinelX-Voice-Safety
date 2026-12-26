@@ -2,6 +2,8 @@
 
 This checklist records release decisions and evidence still requiring human review. It does not authorize staging, committing, or publishing by itself.
 
+The December 5, 2026 checklist entries below are historical records. The working branch is `feature/sentinelx-control-center`; the recorded `develop` snapshot does not describe the current worktree. A frozen release commit and its evidence remain to be established.
+
 Status key: `[x]` completed and locally verified or directly supplied; `[~]` evidence exists but awaits independent review; `[ ]` pending human approval/action; `[?]` not verified or not demonstrated.
 
 ## Candidate and competition details
@@ -11,13 +13,13 @@ Status key: `[x]` completed and locally verified or directly supplied; `[~]` evi
 - [~] Candidate supplied deadline: Sunday, December 6, 2026, at 5:00 PM IST. Independently verify the official competition source and submission route.
 - [ ] Confirm the AI assistance disclosure against current competition rules.
 
-## Repository and branch reconciliation
+## Repository and branch reconciliation — historical snapshot
 
 - [ ] Decide which branch/release workflow is authoritative; do not merge or overwrite history without review.
 - [x] Local branch observed: `develop`, HEAD `7881a0558f96421b1e955bbe0aa1893cfff27ce2`.
 - [x] Public remote observed: `origin` = `https://github.com/priyanshuranjan02/SentinelX-Voice-Safety.git`; remote `develop` was at the same SHA. Remote `main` was `cf73309183aeb32171de7da4a2f111e1c1871230`, one commit ahead; its tree includes `LICENSE`, absent from local `develop`.
 - [ ] Review whether the remote `LICENSE` should be included in the final submission branch.
-- [x] Current worktree snapshot contains 19 tracked modified files and 102 untracked files; none are staged. The submission implementation, Alembic revisions, lockfiles, tests, demo tooling, and documentation are part of this worktree and are not yet present in the public `main` snapshot.
+- [x] The December 5 worktree snapshot contained 19 tracked modified files and 102 untracked files; none were staged. The submission implementation, Alembic revisions, lockfiles, tests, demo tooling, and documentation were part of that worktree and were not yet present in the public `main` snapshot.
 - [ ] Review the full changed/untracked file list and select only intended submission files. `docs/archive/legacy-001_outbox_leases_and_sequence.sql` is historical reference material; decide whether it belongs in the final package.
 - [ ] Inspect the final staged diff after the candidate stages only approved files. This checklist was added as an untracked file and is not staged.
 - [ ] Confirm the target commit SHA only after final review and freeze. Do not substitute the current HEAD for the future submission commit.
@@ -30,7 +32,7 @@ Status key: `[x]` completed and locally verified or directly supplied; `[~]` evi
 - [ ] Review `.env.example` for development-only credentials before including it; never deploy its sample values.
 - [ ] Review all added source, test, benchmark, and audit-log files for secrets or unintended personal data before staging.
 
-## Runtime and evidence
+## Runtime and evidence — historical December 5 results
 
 - [~] Warm-cache `make demo` evidence in existing reports: exit 0 in 23.814 seconds; image layers were cached. This prior run was not repeated in this review.
 - [x] Isolated no-build-cache Compose-equivalent run: application services were built with `docker compose build --pull --no-cache`, then the disposable `sentinelx_test` / Redis DB 15 sample ran and exited 0. It reported two events, two receipts, two evaluation runs, two authenticated facts, and one idempotent replay. Combined build/run/stop commands took approximately 78 seconds; an initial attempt failed before the demo because the separate `migrate` image had not yet been built, and the corrected run succeeded.
@@ -46,7 +48,7 @@ Status key: `[x]` completed and locally verified or directly supplied; `[~]` evi
 ## Final candidate actions
 
 - [ ] Candidate verifies the supplied details in `SUBMISSION.md` and confirms official deadline and submission/push rules against competition materials.
-- [ ] Resolve the `develop` versus `main` branch difference, including the remote-only `LICENSE` commit.
+- [ ] Revisit the historical `develop` versus `main` branch difference, including the remote-only `LICENSE` commit. The current working branch is `feature/sentinelx-control-center`. Decide on branch promotion or merges against the actual release workflow; this historical item does not instruct a merge now.
 - [ ] Review sensitive files and the intended file list; inspect staged diff before commit.
 - [ ] Run the final checks and demo on the exact reviewed tree, recording cold-cache limitations accurately.
 - [ ] Obtain independent review approval.

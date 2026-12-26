@@ -20,11 +20,11 @@
 
 ## Not verified for deployment
 
-- No live OIDC/OAuth identity provider is selected. Provider, issuer, audience, subject claim, JWKS/trust roots, key rotation and outage policy require security approval and live verification.
+- WorkOS AuthKit is selected. Enabling operator authentication requires a nonblank `OPERATOR_AUTH_AUDIENCE` matching the token’s `aud` claim. Production login remains blocked pending verified MFA assurance and live WorkOS staging validation. Verify issuer, subject, JWKS trust roots, key rotation and outage handling in staging.
 - Local Compose uses an administrator only to initialize its PostgreSQL container; migration, API, worker runtime, and trusted provisioning use distinct role URLs. Deployment must provision roles using an approved secret manager and repeat RLS/ownership checks using the actual runtime role.
 - `.env.example` contains placeholders only. Do not deploy placeholder values.
 - No independent production audit, external penetration test, rate-limit test, data-retention approval, transcript deletion process, encryption/key-management review, or load validation under production network/storage conditions has been performed here.
-- Redis AOF is configured in Compose. Source and unit tests cover stable event-ID reconciliation; live Redis tests require a disposable `TEST_REDIS_URL` targeting DB 15. This review does not claim power-loss durability or verify AOF recovery by crashing/restarting a dedicated Redis host. Delivery remains at least once, and production alert delivery plus retention/archival are not configured by the application.
+- H4 disposable integration evidence is recorded in [the H4 delivery validation report](security/h4-delivery-validation.md): the full consumer suite reported 31 passed, the full outbox/PostgreSQL suite reported 10 passed, the focused RDB snapshot/restore test reported 1 passed, and the Redis integration suite reported 1 passed with no skips. Consumer/outbox shared-service tests used disposable `sentinelx_test` schemas and the dedicated Redis DB 15; the RDB test used a separate local Redis process and private temporary persistence directory. The RDB result does not validate the production AOF backup/restore procedure. Delivery remains at least once, not exactly once or lossless. Production-equivalent AOF backup/restore, external alert delivery, operator-response/runbook validation and production-equivalent recovery checks remain outstanding.
 - Test-only RLS roles and generated identities are scoped to disposable schemas/databases. Production role/grant deployment remains pending.
 
 ## Fail-closed product/operations gates

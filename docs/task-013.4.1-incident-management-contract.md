@@ -114,7 +114,7 @@ For v1, incident priority is operator-assigned and nullable until set. Do not ma
 
 Authentication, membership, and authorization are separate checks:
 
-1. Authenticate a stable operator principal from a validated identity assertion. The issuer/subject and token issuer/audience contract are not selected yet.
+1. Authenticate a stable operator principal from a validated identity assertion. WorkOS is selected. Enabling operator authentication requires a nonblank `OPERATOR_AUTH_AUDIENCE` matching the token’s `aud` claim. Production login remains blocked pending verified MFA assurance and live WorkOS staging validation.
 2. Resolve an active membership for the selected tenant. The tenant must be authorized for that principal; request-body tenant values cannot establish scope.
 3. Check the explicit role grants for the requested operation.
 
@@ -172,7 +172,7 @@ No silent tenant-scope bypass is allowed. A worker must identify itself, verify 
 
 ### Deployment prerequisites
 
-Compose separates the Alembic migration credential from the application runtime credential, and the trusted provisioning CLI has its own URL. API uses `sentinelx_api`; workers use `sentinelx_runtime`, and only the API role has operator-session access. Production must provision these roles in its secret manager, verify ownership/grants under the actual runtime identities, and test FORCE RLS plus transaction-local context cleanup. Local Compose configuration is not evidence of production role readiness.
+Compose separates the Alembic migration credential from the application runtime credential, and the trusted provisioning CLI has its own URL. API uses `sentinelx_api`; workers use `sentinelx_runtime`, and only the API among application roles has operator-session access. Production must provision these roles in its secret manager, verify ownership/grants under the actual runtime identities, and test FORCE RLS plus transaction-local context cleanup. Local Compose configuration is not evidence of production role readiness.
 
 Custom PostgreSQL settings are context markers, not cryptographic identity. They must only be set by the validated application/service dependency; SQL injection prevention, least privilege, and parameterized queries remain required.
 

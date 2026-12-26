@@ -35,10 +35,22 @@ schema.
 
 1. Set `POSTGRES_ADMIN_DATABASE_URL` to a trusted administrator connection whose
    database component is the selected database. Set `DATABASE_NAME` to that
-   exact database name. Do not put passwords in shell history or a checked-in
-   file.
-2. Create the seven non-superuser, `NOBYPASSRLS`, `NOINHERIT` login roles and
-   schema grants:
+   exact database name. The bootstrap operator must be a superuser or have the
+   required role/ACL authority. For a non-superuser with `public` CREATE, its
+   existing global and `public` default ACLs must not grant access to application
+   roles or grant PUBLIC privileges beyond ordinary non-grantable routine
+   `EXECUTE`. This includes reviewing implicit PUBLIC type USAGE. Resolve unsafe
+   defaults explicitly before retrying. Bootstrap normalizes only migrator
+   defaults and preserves defaults of other creators.
+   Do not put passwords in shell history or a checked-in file.
+2. For a fresh database, run the read-only object/schema/name scope check,
+   creator-ACL check, and ownership check before bootstrap changes. Existing
+   installations with legacy-owned objects must first follow the explicit
+   ownership-transition sequence below. There is no automatic legacy-owner
+   exception: an unrelated role cannot qualify by owning an allowlisted object.
+   The scope check itself accepts legacy ownership and only validates supported
+   schemas and object names. Then create the seven non-superuser, `NOBYPASSRLS`,
+   `NOINHERIT` login roles and schema grants:
 
    ```sh
    psql --single-transaction "$POSTGRES_ADMIN_DATABASE_URL" -v "database_name=$DATABASE_NAME" \
@@ -147,25 +159,41 @@ Bootstrap also removes `PUBLIC` schema `CREATE` and database `CREATE/TEMP` and
 normalizes migrator defaults for all application roles. It preserves `CONNECT`,
 schema `USAGE`, migrator ownership, and grants belonging to unrelated roles.
 
-The scope of PUBLIC object-ACL normalization is all objects in `public`; before
-applying a grant script, review that schema for third-party or unrelated objects
-whose PUBLIC access is intentionally required. Application roles may not own any
-public relation, routine, type, the public schema, or the target database. These
-scripts do not automatically transfer ownership. An unexpected owner, missing
-protected integrity object, or role-membership path stops the grant run for
-manual review. The read-only verifier reports direct/PUBLIC catalog ACLs and
-effective table, column, sequence, function, schema, and database privileges;
-static tests do not establish the live effective ACL result.
+The grant scripts require an explicit transaction. Use `psql --single-transaction`
+and `ON_ERROR_STOP` as shown above. A savepoint guard rejects standalone
+autocommit execution. To apply all six allowlists atomically, pass all six
+`-f` arguments to the same `psql --single-transaction` invocation. A failed
+postcondition rolls back the entire invocation. Reapply all six scripts after
+reviewing a migration that changes the ACL inventory.
 
-New migrator-owned tables, sequences, and routines receive no automatic
-application/PUBLIC default privileges. Explicitly add each new object to the
-appropriate grant script after reviewing its data and callers. Default ACLs for
-other grantors and unrelated roles are left untouched. Existing table ACLs are
-reconciled only by the appropriate post-migration grant script.
+Normalization is intended for a dedicated SentinelX database with only the
+reviewed objects in `public`. The scope-only guard rejects additional user
+schemas, unrecognized public relations, routines and standalone types. A
+separate post-transition ownership check requires the approved relations and
+protected trigger functions to belong to `sentinelx_migrator`. Scope validation
+accepts legacy owners and performs no ownership changes. The creator check
+rejects unsupported non-superuser creation paths. The trusted database
+administrator and PostgreSQL superusers remain inherently privileged. Review
+`postgres-assert-supported-acl-scope.sql` when adding objects.
+`postgres-assert-supported-ownership.sql` checks ownership only. Complete integrity
+guarantees also require `postgres-assert-migrator-integrity-ownership.sql`. Ownership
+transitions remain explicit and are never performed by the grant scripts.
 
-The scripts are not a substitute for the repository's disposable PostgreSQL
-test harness. They are static deployment templates until executed and inspected
-against an isolated PostgreSQL instance.
+The exact table, column and sequence allowlists are recorded in
+`postgres-expected-application-acls.sql` and checked against the six grant
+scripts by static tests. Schema USAGE and database CONNECT are checked
+separately. Each script checks its target role's effective privileges and grant
+options, including PUBLIC paths, and checks migrator defaults for tables,
+sequences, routines, types and schemas. The scripts preserve other creators'
+default ACLs and do not use CASCADE. The read-only verifier inventories all
+creators' explicit defaults and effective privileges.
+
+The opt-in PostgreSQL tests require `psql` and
+`TEST_ACL_TRANSITION_DATABASE_URL` pointing directly to a local, disposable
+`sentinelx_test` with the complete migrated public schema and roles. The test
+runs transitions inside transactions and rolls them back. A loopback address
+can still be a tunnel, so independently verify the target identity before use.
+Static tests and skipped integration tests do not establish live ACL behavior.
 
 ## Trusted policy and risk administration
 
@@ -218,7 +246,7 @@ also remove a prior broad table-level UPDATE grant.
 | Role | Intended use | Database/schema | Table access |
 | --- | --- | --- | --- |
 | `sentinelx_migrator` | Alembic only | `CONNECT`; `USAGE, CREATE` on `public`; owns objects it creates | DDL and data migration access as object owner; no superuser or `BYPASSRLS` |
-| `sentinelx_runtime` | Four workers | `CONNECT`; `USAGE` on `public`; no `CREATE` | Explicit worker reads and operational DML; no operator-session access or credential, policy, or risk-model administrative writes |
+| `sentinelx_runtime` | Four workers and trusted replay | `CONNECT`; `USAGE` on `public`; no `CREATE` | Worker processing and replay persistence only. No ingestion inserts, incident access, operator access or administrative writes |
 | `sentinelx_api` | FastAPI process | `CONNECT`; `USAGE` on `public`; no `CREATE` | API event/fact and incident operations; session `SELECT/INSERT` and column-scoped `UPDATE`; no session `DELETE` or admin writes |
 | `sentinelx_provisioner` | Trusted operator CLI | `CONNECT`; `USAGE` on `public`; no `CREATE` | Identity `SELECT/INSERT`; membership and role-grant `SELECT/INSERT/UPDATE`; access-event `INSERT`; two ID sequences `USAGE` |
 | `sentinelx_credential_issuer` | Trusted credential CLI | `CONNECT`; `USAGE` on `public`; no `CREATE` | Credential `SELECT/INSERT/UPDATE`; no sequence privileges |
@@ -238,8 +266,11 @@ must not be under runtime-owner control. RLS remains FORCE-enabled by migrations
 0011/0012; no grant here disables it. RLS policies consume transaction-local
 context set by trusted application code. A database credential holder can set
 custom GUCs, so RLS is defense in depth and is not a replacement for application
-membership and role authorization. The API role alone can access operator session
-rows and encrypted provider tokens; workers have no session-table privileges.
+membership and role authorization. Among application roles, only the API can access
+operator sessions. Workers have no session-table privileges. The optional
+[manual retention job](operator-authentication.md#manual-operator-session-credential-retention)
+requires a separately controlled, short-lived column-restricted login.
+The application grant scripts do not provision it.
 Cookies contain only opaque random values.
 
 Startup checks the explicit `MIGRATOR_OWNED_INTEGRITY_TABLES`,
@@ -253,11 +284,12 @@ ordinary application roles must not own integrity objects that would let them
 alter trigger enforcement. The verifier reports protected relation, sequence,
 trigger-function and trigger attachment ownership, including whether any of the
 API, worker, issuer, admin, or provisioner roles owns them. Bootstrap rejects
-application-role ownership while allowing a reviewed legacy owner to be moved by
-the explicit transition. Every post-migration grant script requires the listed
+existing supported objects owned by anyone other than `sentinelx_migrator`.
+Legacy installations require the explicit transition first. Every
+post-migration grant script requires the listed
 integrity objects and their expected triggers to be owned by
-`sentinelx_migrator` before changing ACLs. Unrelated public functions are not
-classified as protected and are not required to be migrator-owned. Keep the
+`sentinelx_migrator` before changing ACLs. The separate scope check rejects
+unrelated public functions regardless of their owner. Keep the
 inventories and explicit transition allowlist in sync with future integrity
 migrations.
 
@@ -272,9 +304,22 @@ API grants map to source operations: event ingestion writes `voice_events`,
 `conversations`, and `outbox_records`; fact ingestion writes `structured_facts`;
 authenticated incident routes read and maintain incident state, links, and event
 rows. Worker grants cover publisher/consumer outbox, receipt/dead-letter/evaluation
-state, finding/risk projection jobs, and risk snapshots. Runtime also retains the
-specific read/write permissions used by the trusted replay path. Runtime only reads
-policy definitions and risk model/approval history. The policy administrator
+state, finding/risk projection jobs, and risk snapshots. The runtime role can
+update existing outbox records but cannot insert them. It has no access to the
+six API sequences for events, facts, outbox records, incidents, links and incident events.
+
+Replay reads conversations, voice events, structured facts, producer credentials
+and policy versions. It can insert replay results, fact links and finding jobs.
+The only conversation write privilege is `UPDATE (updated_at)` for row locking.
+Runtime cannot read `policy_identities`, operator identities, memberships, role
+grants, access events, incident service identities or tenant service grants.
+It retains read-only access to policy versions and risk model/approval history.
+Reapply the guarded runtime script as documented above to remove legacy grants
+through ACL normalization. Verify the effective permissions with
+`tests/test_admin_role_postgres.py::test_runtime_effective_ingestion_incident_and_replay_privileges`
+using the disposable runtime login before exercising replay with API-seeded data.
+
+The policy administrator
 creates and activates policy versions; the risk administrator registers model
 definitions and appends approval/revocation events. The credential issuer alone
 inserts and revokes producer credentials. The runtime grant script explicitly
@@ -304,20 +349,45 @@ Prerequisites before a transition:
 * Confirm the target is the intended database, `public` is the SentinelX schema,
   migrations are at an understood revision, and the allowlisted object inventory
   matches the actual catalog. Resolve unrelated or missing objects manually.
-* Create `sentinelx_migrator` with the bootstrap script. Execute the transition
-  as a trusted database administrator or an operator that owns every listed
-  object and has authority to transfer ownership to the new role.
+* Bootstrap now requires migrator ownership before it makes changes. If
+  `sentinelx_migrator` does not exist, create it separately as a trusted DBA with
+  these restricted attributes (leave its password unset until secret
+  provisioning):
+
+  ```sql
+  CREATE ROLE sentinelx_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOINHERIT NOREPLICATION NOBYPASSRLS;
+  ```
+
+  If it already exists, verify those attributes and that it has no memberships.
+  Execute the transition as a trusted database administrator or an operator that
+  owns every listed object and has authority to transfer ownership to the new role.
 * Review `scripts/postgres-transition-ownership.sql` before execution. It changes
   only the fixed SentinelX table, sequence, and trigger-function allowlists in
   `public`; it does not scan or change arbitrary database objects. It is guarded
   by the same exact database-name check.
 
-Run only after review, against the selected database:
+Before executing the transition, verify that the destination role has USAGE
+and CREATE on public and that the administrator can transfer each object.
+Resolve missing prerequisites through a reviewed DBA change. Run the scope
+guard and the reviewed transfer together against the selected database.
 
-```sh
-psql "$POSTGRES_ADMIN_DATABASE_URL" -v "database_name=$DATABASE_NAME" \
-  -v ON_ERROR_STOP=1 -f scripts/postgres-transition-ownership.sql
-```
+~~~sh
+psql -X --single-transaction "$POSTGRES_ADMIN_DATABASE_URL" -v "database_name=$DATABASE_NAME" \
+  -v ON_ERROR_STOP=1 -f scripts/postgres-assert-supported-acl-scope.sql \
+  -f scripts/postgres-transition-ownership.sql \
+  -f scripts/postgres-assert-supported-ownership.sql
+~~~
+
+Verify the resulting owners. Separately remove any obsolete effective CREATE
+paths on public, including legacy role, membership and PUBLIC paths. Only the
+designated migrator and the current trusted administrator may retain CREATE
+among ordinary roles. Ownership transfer alone does not remove CREATE.
+Review global and public creator defaults before rerunning bootstrap.
+Never use an application login as the bootstrap administrator. Use a trusted
+DBA able to maintain standalone roles without membership edges.
+After bootstrap, apply pending migrations as the migrator, apply all six
+reviewed grant scripts and verify the resulting permissions.
 
 The script transfers the Alembic version table, application tables, known
 integer-ID sequences, and migration-installed trigger functions. Indexes,
