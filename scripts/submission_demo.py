@@ -77,6 +77,7 @@ def main() -> int:
     }
     env = os.environ.copy()
     env.update(ports)
+    env["APP_ENV"] = "development"
     env["POSTGRES_ADMIN_USER"] = "sentinelx_admin"
     env["POSTGRES_PASSWORD"] = secrets.token_hex(32)
     role_passwords = {
@@ -122,7 +123,7 @@ def main() -> int:
             project,
             env,
             [
-                "exec", "-T", "postgres", "psql", "-U", env["POSTGRES_ADMIN_USER"],
+                "exec", "-T", "postgres", "psql", "--single-transaction", "-U", env["POSTGRES_ADMIN_USER"],
                 "-d", "sentinelx_test", "-v", "database_name=sentinelx_test",
                 "-v", "ON_ERROR_STOP=1", "-f", "/sentinelx/scripts/postgres-create-roles.sql",
             ],
@@ -153,7 +154,7 @@ def main() -> int:
                 project,
                 env,
                 [
-                    "exec", "-T", "postgres", "psql", "-U", env["POSTGRES_ADMIN_USER"],
+                    "exec", "-T", "postgres", "psql", "--single-transaction", "-U", env["POSTGRES_ADMIN_USER"],
                     "-d", "sentinelx_test", "-v", "database_name=sentinelx_test",
                     "-v", "ON_ERROR_STOP=1", "-f", f"/sentinelx/scripts/{grant_script}",
                 ],

@@ -2,20 +2,18 @@
 -- intended database, for example:
 -- psql "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
 --   -v ON_ERROR_STOP=1 -f scripts/postgres-check-role-security.sql
--- This script issues SELECT statements only and never changes role/ACL state.
+-- Guards raise exceptions on invalid input. The inventory never changes role/ACL state.
 
 \set ON_ERROR_STOP on
 \if :{?database_name}
 \else
-  \echo 'ERROR: supply the target database with -v database_name=<database>'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'supply the target database with -v database_name=<database>'; END $guard$;
 \endif
 
 SELECT current_database() = :'database_name' AS sentinelx_target_database_matches \gset
 \if :sentinelx_target_database_matches
 \else
-  \echo 'ERROR: connected database does not match database_name'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'connected database does not match database_name'; END $guard$;
 \endif
 
 \echo 'Role attributes, memberships, and effective CREATE/TEMP privileges'
@@ -71,7 +69,7 @@ ORDER BY c.relkind, c.relname;
 \echo 'Protected integrity relations: expected owner is sentinelx_migrator'
 WITH protected(relation_name) AS (
   SELECT unnest(ARRAY[
-    'policy_versions', 'evaluation_runs', 'structured_facts', 'producer_credentials',
+    'voice_events', 'policy_versions', 'evaluation_runs', 'structured_facts', 'producer_credentials',
     'conversation_evaluation_replays', 'conversation_evaluation_replay_facts',
     'finding_occurrences', 'finding_case_events', 'risk_model_versions',
     'risk_model_approval_events', 'risk_score_snapshots', 'operator_identities',
@@ -82,6 +80,7 @@ WITH protected(relation_name) AS (
 )
 SELECT protected.relation_name, c.relkind,
        pg_get_userbyid(c.relowner) AS owner,
+       COALESCE(pg_get_userbyid(c.relowner) = 'sentinelx_migrator', false) AS owner_is_migrator,
        pg_get_userbyid(c.relowner) IN (
          'sentinelx_api', 'sentinelx_runtime', 'sentinelx_credential_issuer',
          'sentinelx_policy_admin', 'sentinelx_risk_admin', 'sentinelx_provisioner'
@@ -93,7 +92,7 @@ ORDER BY protected.relation_name;
 \echo 'Sequences backing protected integrity relations: expected owner is sentinelx_migrator'
 WITH protected(sequence_name) AS (
   SELECT unnest(ARRAY[
-    'evaluation_runs_id_seq', 'structured_facts_id_seq', 'finding_case_events_id_seq',
+    'voice_events_id_seq', 'evaluation_runs_id_seq', 'structured_facts_id_seq', 'finding_case_events_id_seq',
     'risk_model_approval_events_id_seq', 'risk_score_snapshots_id_seq',
     'tenant_operator_role_grants_id_seq', 'operator_access_events_id_seq',
     'tenant_incident_service_grants_id_seq', 'incidents_id_seq',
@@ -102,6 +101,7 @@ WITH protected(sequence_name) AS (
 )
 SELECT protected.sequence_name, c.relkind,
        pg_get_userbyid(c.relowner) AS owner,
+       COALESCE(pg_get_userbyid(c.relowner) = 'sentinelx_migrator', false) AS owner_is_migrator,
        pg_get_userbyid(c.relowner) IN (
          'sentinelx_api', 'sentinelx_runtime', 'sentinelx_credential_issuer',
          'sentinelx_policy_admin', 'sentinelx_risk_admin', 'sentinelx_provisioner'
@@ -114,6 +114,7 @@ ORDER BY protected.sequence_name;
 WITH protected(function_name, relation_name) AS (
   VALUES
     ('sentinelx_guard_policy_version_update', 'policy_versions'),
+    ('sentinelx_reject_voice_event_mutation', 'voice_events'),
     ('sentinelx_reject_evaluation_run_mutation', 'evaluation_runs'),
     ('sentinelx_reject_structured_fact_mutation', 'structured_facts'),
     ('sentinelx_protect_producer_credential', 'producer_credentials'),
@@ -147,7 +148,13 @@ WITH protected(function_name, relation_name) AS (
 )
 SELECT protected.function_name, protected.relation_name,
        t.tgname AS trigger_name,
+       t.tgenabled AS trigger_enabled_state,
        pg_get_userbyid(p.proowner) AS function_owner,
+       COALESCE(pg_get_userbyid(p.proowner) = 'sentinelx_migrator', false) AS owner_is_migrator,
+       COALESCE(t.oid IS NOT NULL AND t.tgenabled IN ('O', 'A')
+                AND (protected.function_name <> 'sentinelx_reject_voice_event_mutation'
+                     OR (t.tgtype = 27 AND t.tgqual IS NULL AND t.tgattr::text = '')),
+                false) AS enabled_on_expected_relation,
        pg_get_userbyid(c.relowner) AS relation_owner,
        pg_get_userbyid(p.proowner) IN (
          'sentinelx_api', 'sentinelx_runtime', 'sentinelx_credential_issuer',
@@ -215,16 +222,16 @@ WHERE n.nspname = 'public' AND c.relname = 'operator_sessions'
   AND a.attnum > 0 AND NOT a.attisdropped AND acl.grantee = 0
 ORDER BY 1, 2;
 
-\echo 'Migrator default ACL entries (including PUBLIC and unrelated grantees for review)'
-SELECT COALESCE(n.nspname, '<global>') AS schema_name,
+\echo 'All creator default ACL entries (including PUBLIC and unrelated grantees for review)'
+SELECT pg_get_userbyid(d.defaclrole) AS creator, COALESCE(n.nspname, '<global>') AS schema_name,
        d.defaclobjtype,
        CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END AS grantee,
        acl.privilege_type, acl.is_grantable
 FROM pg_default_acl d
 LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
 CROSS JOIN LATERAL aclexplode(d.defaclacl) acl
-WHERE d.defaclrole = (SELECT oid FROM pg_roles WHERE rolname = 'sentinelx_migrator')
-ORDER BY schema_name, d.defaclobjtype, grantee, acl.privilege_type;
+
+ORDER BY creator, schema_name, d.defaclobjtype, grantee, acl.privilege_type;
 
 \echo 'Effective application-role privileges on public relations (including PUBLIC and membership paths)'
 WITH application_roles(role_name) AS (
@@ -302,7 +309,8 @@ SELECT objects.object_type, objects.object_name, names.grantee,
        acl.privilege_type, acl.is_grantable
 FROM (
   SELECT 'relation'::text AS object_type, format('%I.%I', n.nspname, c.relname) AS object_name,
-         c.relowner AS owner_oid, c.relacl AS object_acl, 'r'::"char" AS acl_kind
+         c.relowner AS owner_oid, c.relacl AS object_acl,
+         CASE WHEN c.relkind = 'S' THEN 's'::"char" ELSE 'r'::"char" END AS acl_kind
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
   UNION ALL

@@ -506,6 +506,7 @@ class ConsumerDeadLetter(Base):
     __tablename__ = "consumer_dead_letters"
     __table_args__ = (
         UniqueConstraint("stream_message_id", name="uq_consumer_dead_letters_stream_message"),
+        Index("ix_dead_letter_event_error", "event_id", "error_class"),
         CheckConstraint("attempt_count >= 1", name="ck_consumer_dead_letters_attempt_count"),
     )
 
@@ -1156,6 +1157,10 @@ class OperatorSession(Base):
     issuer: Mapped[str] = mapped_column(String(512), nullable=False)
     subject: Mapped[str] = mapped_column(String(512), nullable=False)
     workos_session_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Nullable so sessions created before the MFA-method policy are not
+    # retroactively treated as having passed it.
+    authentication_method: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    auth_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     access_token_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
     refresh_token_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
     csrf_hash: Mapped[str] = mapped_column(String(64), nullable=False)

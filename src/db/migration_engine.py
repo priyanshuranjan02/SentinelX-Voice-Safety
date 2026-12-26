@@ -48,15 +48,15 @@ def validate_migration_connection(connection) -> None:
         ) from None
 
     try:
-        result = connection.execute(text("SELECT current_user"))
-        authenticated_role = result.scalar_one()
+        result = connection.execute(text("SELECT session_user, current_user"))
+        session_role, effective_role = result.one()
     except Exception:
         if caller_transaction is None:
             _rollback_validation_transaction(connection)
         raise RuntimeError(
             f"Unable to verify authenticated PostgreSQL role {MIGRATOR_ROLE} for Alembic connection"
         ) from None
-    if authenticated_role != MIGRATOR_ROLE:
+    if session_role != MIGRATOR_ROLE or effective_role != MIGRATOR_ROLE:
         if caller_transaction is None:
             _rollback_validation_transaction(connection)
         raise RuntimeError(

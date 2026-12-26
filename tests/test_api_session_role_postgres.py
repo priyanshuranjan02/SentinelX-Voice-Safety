@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import os
+import threading
+from types import SimpleNamespace
 import uuid
 
 import pytest
@@ -13,11 +16,14 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
+from starlette.requests import Request
+from starlette.responses import Response
 
 from postgres_test_support import install_test_search_path, validate_test_database_url
 from src.core.config import settings
-from src.db.models import OperatorSession
+from src.db.models import OperatorIdentity, OperatorSession
 from src.operators.access import require_safe_runtime_role
+from src.operators import workos_auth
 from src.schemas.events import VoiceEventIn
 from src.api.routes.events import _persist_event
 
@@ -155,6 +161,8 @@ def test_api_session_lifecycle_and_worker_denial_with_column_grants(role_schema)
         issuer="https://issuer.example",
         subject="api-role-test-subject",
         workos_session_id="api-role-test-workos-session",
+        authentication_method="Password",
+        auth_policy_version=workos_auth.AUTH_POLICY_VERSION,
         access_token_encrypted="test-encrypted-access-token",
         refresh_token_encrypted="test-encrypted-refresh-token",
         csrf_hash=uuid.uuid4().hex * 2,
@@ -177,11 +185,13 @@ def test_api_session_lifecycle_and_worker_denial_with_column_grants(role_schema)
 
     with api_sessions() as db:
         values = db.execute(text(
-            "SELECT access_token_encrypted, refresh_token_encrypted, revoked_at "
+            "SELECT access_token_encrypted, refresh_token_encrypted, revoked_at, "
+            "authentication_method, auth_policy_version "
             "FROM operator_sessions WHERE session_id = :session_id"
         ), {"session_id": session_id}).one()
         assert values[0:2] == ("rotated-access-token", "rotated-refresh-token")
         assert values[2] is not None
+        assert values[3:] == ("Password", workos_auth.AUTH_POLICY_VERSION)
 
     with api_sessions() as db:
         with pytest.raises(DBAPIError):
@@ -325,3 +335,226 @@ def test_api_operational_column_grants_support_row_locks_without_table_wide_upda
                     f"UPDATE {table} SET {forbidden_column} = {forbidden_column} WHERE false"
                 ))
             db.rollback()
+
+
+def test_voice_event_guard_allows_api_ingestion_and_duplicate_retry(role_schema):
+    _, api_sessions, _, schema = role_schema
+    event = VoiceEventIn(
+        event_id=uuid.uuid4().hex, tenant_id="tenant", conversation_id="conversation",
+        agent_id="agent", sequence_no=1, speaker="agent", text="original",
+        occurred_at=datetime.now(timezone.utc),
+    )
+    with api_sessions() as db:
+        assert db.execute(text("SELECT session_user, current_user, current_schema()")).one() == (
+            "sentinelx_api", "sentinelx_api", schema,
+        )
+        assert db.scalar(text("SELECT has_table_privilege('voice_events', 'INSERT')"))
+        assert not db.scalar(text("SELECT has_table_privilege('voice_events', 'UPDATE, DELETE, TRUNCATE')"))
+        assert not db.scalar(text("SELECT has_any_column_privilege('voice_events', 'UPDATE')"))
+        assert _persist_event(event, db).status == "accepted"
+    with api_sessions() as db:
+        assert _persist_event(event, db).status == "duplicate"
+        assert db.execute(text("SELECT event_id, text FROM voice_events")).one() == (event.event_id, "original")
+        assert db.scalar(text("SELECT count(id) FROM outbox_records")) == 1
+
+
+def test_api_revocation_claim_skips_locked_session_and_rejects_stale_refresh(role_schema, monkeypatch):
+    from src.operators import revocations, workos_auth
+
+    _, sessions, _, _ = role_schema
+    now = datetime.now(timezone.utc)
+    local_id = uuid.uuid4()
+    with sessions.begin() as db:
+        db.add(OperatorSession(
+            session_id=local_id, cookie_hash=uuid.uuid4().hex * 2, issuer="https://issuer.example",
+            subject="operator", workos_session_id="provider-session", access_token_encrypted="rotated",
+            refresh_token_encrypted="replacement", csrf_hash=uuid.uuid4().hex * 2,
+            created_at=now, last_seen_at=now, expires_at=now + timedelta(hours=1),
+        ))
+    monkeypatch.setattr(workos_auth, "SessionLocal", sessions)
+    workos_auth._revoke_local_session({
+        "session_id": local_id, "access_token_encrypted": "old", "refresh_token_encrypted": "old",
+    }, now)
+    with sessions.begin() as db:
+        row = db.get(OperatorSession, local_id, with_for_update=True)
+        assert row.revoked_at is None
+        revocations.queue_logout(row, now)
+    sent = []
+    monkeypatch.setattr(revocations, "_send", sent.append)
+    with sessions.begin() as db:
+        assert db.get(OperatorSession, local_id, with_for_update=True).revoked_at is not None
+        assert not revocations.deliver_one(sessions)
+    assert revocations.deliver_one(sessions)
+    assert not revocations.deliver_one(sessions)
+    assert sent == ["provider-session"]
+
+
+def test_postgres_concurrent_validation_cannot_authorize_after_logout_commits(
+    role_schema, monkeypatch
+):
+    """Exercise row-lock fencing between token validation and local logout."""
+    admin_sessions, api_sessions, _runtime_sessions, _schema = role_schema
+    issuer = "https://issuer.example"
+    subject = f"mfa-race-{uuid.uuid4().hex}"
+    opaque = uuid.uuid4().hex
+    csrf = uuid.uuid4().hex
+    session_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    with admin_sessions.begin() as db:
+        db.add(OperatorIdentity(issuer=issuer, subject=subject, is_active=True))
+    with api_sessions.begin() as db:
+        db.add(
+            OperatorSession(
+                session_id=session_id,
+                cookie_hash=workos_auth._digest(opaque),
+                issuer=issuer,
+                subject=subject,
+                workos_session_id="mfa-race-workos-session",
+                authentication_method="Password",
+                auth_policy_version=workos_auth.AUTH_POLICY_VERSION,
+                access_token_encrypted="encrypted:access-token",
+                refresh_token_encrypted="encrypted:refresh-token",
+                csrf_hash=workos_auth._digest(csrf),
+                created_at=now,
+                last_seen_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+
+    monkeypatch.setattr(workos_auth, "SessionLocal", api_sessions)
+    monkeypatch.setattr(settings, "app_env", "staging")
+    monkeypatch.setattr(settings, "operator_auth_enabled", True)
+    monkeypatch.setattr(settings, "allowed_origins", "https://console.sentinelx.example")
+
+    class TestCipher:
+        def decrypt(self, _value):
+            return b"access-token"
+
+    monkeypatch.setattr(workos_auth, "_fernet", lambda: TestCipher())
+    token_validation_started = threading.Event()
+    allow_token_validation_to_finish = threading.Event()
+
+    def validate(_token):
+        token_validation_started.set()
+        if not allow_token_validation_to_finish.wait(timeout=10):
+            raise AssertionError("test did not release the token-validation checkpoint")
+        return {"iss": issuer, "sub": subject, "sid": "mfa-race-workos-session"}
+
+    monkeypatch.setattr(workos_auth, "_validate_access_token", validate)
+    app = SimpleNamespace(state=SimpleNamespace(redis_client=None))
+    get_request = Request(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "https",
+            "path": "/api/v1/operator/auth/session",
+            "raw_path": b"/api/v1/operator/auth/session",
+            "query_string": b"",
+            "server": ("sentinelx.example", 443),
+            "client": ("127.0.0.1", 40000),
+            "headers": [(b"cookie", f"sentinelx_session={opaque}".encode())],
+            "app": app,
+        }
+    )
+
+    def validate_session():
+        try:
+            workos_auth._load_session(get_request)
+            return None
+        except Exception as exc:  # Return across the thread boundary for assertion.
+            return exc
+
+    def post_request():
+        return Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": "/api/v1/operator/auth/logout",
+                "raw_path": b"/api/v1/operator/auth/logout",
+                "query_string": b"",
+                "server": ("sentinelx.example", 443),
+                "client": ("127.0.0.1", 40001),
+                "app": app,
+                "headers": [
+                    (b"cookie", f"sentinelx_session={opaque}; sentinelx_csrf={csrf}".encode()),
+                    (b"origin", b"https://console.sentinelx.example"),
+                    (b"x-csrf-token", csrf.encode()),
+                ],
+            }
+        )
+
+    monkeypatch.setattr(workos_auth, "deliver_one", lambda *_args, **_kwargs: False)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            validation = executor.submit(validate_session)
+            assert token_validation_started.wait(
+                timeout=10
+            ), "validation never reached the token checkpoint"
+            response = Response()
+            workos_auth.logout(post_request(), response)
+            assert response.status_code == 204
+            allow_token_validation_to_finish.set()
+            error = validation.result(timeout=10)
+        assert isinstance(error, workos_auth.HTTPException)
+        assert error.status_code == 401
+        with admin_sessions() as db:
+            row = db.get(OperatorSession, session_id)
+            assert row is not None and row.revoked_at is not None
+            assert row.access_token_encrypted == "revoked"
+    finally:
+        allow_token_validation_to_finish.set()
+
+
+def test_retention_skips_concurrent_logout_and_competing_batch(role_schema):
+    from src.operators import session_retention as retention
+    from src.operators.revocations import queue_logout
+    from src.operators.session_keys import SessionKeys
+
+    url = os.getenv("TEST_SESSION_RETENTION_DATABASE_URL")
+    if not url:
+        pytest.skip("requires disposable TEST_SESSION_RETENTION_DATABASE_URL")
+    admin, api, _, schema = role_schema
+    engine = _role_engine(url, retention.ROLE)
+    install_test_search_path(engine, schema)
+    try:
+        with admin.begin() as db:
+            db.execute(text(f'GRANT USAGE ON SCHEMA "{schema}" TO sentinelx_session_retention'))
+            db.execute(text(
+                'GRANT SELECT (session_id, expires_at, revoked_at, refresh_token_encrypted), '
+                'UPDATE (access_token_encrypted, refresh_token_encrypted) '
+                f'ON "{schema}".operator_sessions TO sentinelx_session_retention'
+            ))
+        now = datetime.now(timezone.utc)
+        old = now - timedelta(days=30)
+        ids = [uuid.uuid4(), uuid.uuid4()]
+        keys = SessionKeys("x" * 32)
+        with api.begin() as db:
+            for local_id in ids:
+                db.add(OperatorSession(
+                    session_id=local_id, cookie_hash=uuid.uuid4().hex * 2, csrf_hash=uuid.uuid4().hex * 2,
+                    issuer="https://issuer.example", subject="operator", workos_session_id=uuid.uuid4().hex,
+                    access_token_encrypted=keys.encrypt(b"access").decode(),
+                    refresh_token_encrypted=keys.encrypt(b"refresh").decode(),
+                    created_at=old, last_seen_at=old, expires_at=old + timedelta(days=1),
+                ))
+        with api.begin() as db:
+            row = db.get(OperatorSession, ids[0], with_for_update=True)
+            queue_logout(row, now)
+            db.flush()
+            with engine.begin() as first:
+                retention._verify_target(first, "sentinelx_test", schema=schema)
+                assert retention._batch(first, retention_days=7)["count"] == 2
+                assert retention._batch(first, retention_days=7, execute=True)["count"] == 1
+                with engine.begin() as second:
+                    assert retention._batch(second, retention_days=7, execute=True)["count"] == 0
+        with engine.begin() as conn:
+            assert retention._batch(conn, retention_days=7, execute=True)["count"] == 0
+        with api() as db:
+            assert db.get(OperatorSession, ids[0]).refresh_token_encrypted.startswith("revoke:v1:")
+            assert db.get(OperatorSession, ids[1]).refresh_token_encrypted == retention.CLEARED
+    finally:
+        engine.dispose()

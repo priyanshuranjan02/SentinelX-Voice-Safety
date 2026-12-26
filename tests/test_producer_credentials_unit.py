@@ -20,7 +20,10 @@ def test_producer_pepper_requires_256_bit_hex_value():
 def test_production_settings_require_a_credential_pepper():
     with pytest.raises(ValidationError, match="PRODUCER_CREDENTIAL_PEPPER is required"):
         Settings(app_env="production")
-    configured = Settings(app_env="production", producer_credential_pepper="cd" * 32)
+    configured = Settings(
+        app_env="production", producer_credential_pepper="cd" * 32,
+        redis_url="rediss://test-user:synthetic@cache.example.org/0",
+    )
     assert isinstance(configured.producer_credential_pepper, SecretStr)
 
 

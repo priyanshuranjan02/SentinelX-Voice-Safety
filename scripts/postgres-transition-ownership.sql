@@ -3,21 +3,19 @@
 -- in docs/database-role-provisioning.md before running this file.
 -- Run as the current owner of every listed object (or a trusted DBA) connected
 -- directly to the intended application DB. This allowlist is never database-wide.
--- Example: psql "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
+-- Example: psql --single-transaction "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
 --   -v ON_ERROR_STOP=1 -f scripts/postgres-transition-ownership.sql
 
 \set ON_ERROR_STOP on
 \if :{?database_name}
 \else
-  \echo 'ERROR: supply the target database with -v database_name=<database>'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'supply the target database with -v database_name=<database>'; END $guard$;
 \endif
 
 SELECT current_database() = :'database_name' AS sentinelx_target_database_matches \gset
 \if :sentinelx_target_database_matches
 \else
-  \echo 'ERROR: connected database does not match database_name; no ownership changed'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'connected database does not match database_name'; END $guard$;
 \endif
 
 DO $$
@@ -57,6 +55,7 @@ BEGIN
 
     FOREACH object_name IN ARRAY ARRAY[
         'sentinelx_guard_policy_version_update',
+        'sentinelx_reject_voice_event_mutation',
         'sentinelx_reject_evaluation_run_mutation',
         'sentinelx_reject_structured_fact_mutation',
         'sentinelx_protect_producer_credential',
@@ -66,9 +65,9 @@ BEGIN
         'guard_operator_identities', 'guard_operator_identities_no_delete',
         'guard_tenant_operator_memberships', 'guard_tenant_operator_memberships_no_delete',
         'guard_tenant_operator_role_grants', 'guard_tenant_operator_role_grants_update',
-        'guard_operator_access_events', 'guard_operator_access_events_no_delete',
+        'guard_operator_access_events',
         'guard_incident_service_identities', 'guard_incident_service_identities_no_delete',
-        'guard_tenant_incident_service_grants', 'guard_tenant_incident_service_grants_no_delete',
+        'guard_tenant_incident_service_grants',
         'guard_tenant_incident_service_grants_update',
         'guard_incident_events_append_only', 'guard_incidents_update',
         'guard_incident_case_links_update', 'guard_incidents_no_delete',

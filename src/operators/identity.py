@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from fastapi import Header, HTTPException, Request, status
+from starlette.concurrency import run_in_threadpool
 
 from src.core.config import settings
 
@@ -51,7 +52,7 @@ async def get_operator_principal(
     if authorization is None and request.cookies.get("sentinelx_session"):
         from src.operators.workos_auth import get_browser_principal
 
-        return get_browser_principal(request)
+        return await run_in_threadpool(get_browser_principal, request)
     if not isinstance(authorization, str):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

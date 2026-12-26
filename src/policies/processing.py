@@ -4,14 +4,44 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
-from src.db.models import EvaluationRun, PolicyVersion, ProcessingReceipt, VoiceEvent
+from src.db.models import ConsumerDeadLetter, EvaluationRun, PolicyVersion, ProcessingReceipt, VoiceEvent
 from src.findings.service import enqueue_evaluation_run
 from src.policies.evaluator import evaluate_policy
 from src.policies.registry import _definition
 from src.schemas.policies import EvaluationRequest, EvidenceEvent, StructuredFact
+
+
+def recoverable_mismatch_evidence():
+    """Correlate to the original receipt, never the corrected delivery's metadata.
+
+    The consumer must hold the receipt lock before using this for recovery.
+    Raw stream and canonical JSON digests use different serializations.
+    """
+    receipt = ProcessingReceipt
+    letter = ConsumerDeadLetter
+    history = select(EvaluationRun.id).where(
+        EvaluationRun.event_id == receipt.event_id,
+    ).correlate(receipt).exists()
+    return select(letter).where(
+        receipt.status == "dead_lettered",
+        receipt.evaluation_status == "not_started",
+        receipt.error_class == "canonical_event_mismatch",
+        letter.stream_message_id == receipt.first_stream_message_id,
+        letter.event_id == receipt.event_id,
+        letter.tenant_id == receipt.tenant_id,
+        letter.conversation_id == receipt.conversation_id,
+        letter.sequence_no == receipt.sequence_no,
+        letter.error_class == receipt.error_class,
+        letter.error_detail == receipt.error_detail,
+        func.jsonb_typeof(letter.event_metadata) == "object",
+        func.jsonb_exists(letter.event_metadata, "receipt_recovery").is_(False),
+        receipt.payload_sha256.regexp_match("^[0-9a-f]{64}$"),
+        letter.payload_sha256.regexp_match("^[0-9a-f]{64}$"),
+        ~history,
+    ).correlate(receipt)
 
 
 def evaluate_receipt(
@@ -70,6 +100,8 @@ def evaluate_receipt(
     )
     statuses: list[str] = []
 
+    # Both delivery and replay hold the event receipt FOR UPDATE through flush.
+    # This also serializes the first run, when no history row exists to lock.
     existing_runs = db.scalars(
         select(EvaluationRun)
         .where(
@@ -79,7 +111,6 @@ def evaluate_receipt(
             ),
         )
         .order_by(EvaluationRun.run_number)
-        .with_for_update()
     ).all()
     latest_by_policy: dict[tuple[str, int], EvaluationRun] = {}
     for run in existing_runs:

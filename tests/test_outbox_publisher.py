@@ -154,7 +154,7 @@ def test_current_claim_can_be_acknowledged():
 
 @pytest.mark.parametrize("failure_index", [0, 2])
 def test_redis_unavailable_stops_batch_and_releases_all_remaining(monkeypatch, failure_index):
-    claims = [(i, f"evt-{i}", f"token-{i}", {"i": i}) for i in range(4)]
+    claims = [(i, f"evt-{i}", f"token-{i}", {"i": i, "event_id": f"evt-{i}"}) for i in range(4)]
     released, operations = [], []
     xadd_calls = 0
 
@@ -166,6 +166,7 @@ def test_redis_unavailable_stops_batch_and_releases_all_remaining(monkeypatch, f
             operations.append(f"xadd-{event_id}")
             if current == failure_index:
                 raise publisher.RedisConnectionError("redis unavailable")
+            return "1-0"
         def close(self):
             pass
 
@@ -188,12 +189,12 @@ def test_redis_unavailable_stops_batch_and_releases_all_remaining(monkeypatch, f
 
 
 def test_acknowledgement_failure_releases_current_and_unprocessed_claims(monkeypatch):
-    claims = [(i, f"evt-{i}", f"token-{i}", {"i": i}) for i in range(3)]
+    claims = [(i, f"evt-{i}", f"token-{i}", {"i": i, "event_id": f"evt-{i}"}) for i in range(3)]
     released = []
 
     class RedisOK:
         def eval(self, *_args, **_kwargs):
-            pass
+            return "1-0"
         def close(self):
             pass
 
@@ -213,6 +214,7 @@ def test_publish_before_ack_crash_can_republish(monkeypatch):
     class RecordingRedis:
         def eval(self, _script, _key_count, _stream, _index, event_id, payload):
             published.append({"event_id": event_id, "payload": payload})
+            return "1-0"
         def close(self):
             pass
 
@@ -225,12 +227,13 @@ def test_publish_before_ack_crash_can_republish(monkeypatch):
 
 
 def test_stale_ack_stops_batch_without_releasing_stale_current_claim(monkeypatch):
-    claims = [(i, f"evt-{i}", f"token-{i}", {"i": i}) for i in range(3)]
+    claims = [(i, f"evt-{i}", f"token-{i}", {"i": i, "event_id": f"evt-{i}"}) for i in range(3)]
     published, released = [], []
 
     class RecordingRedis:
         def eval(self, _script, _key_count, _stream, _index, event_id, _payload):
             published.append(event_id)
+            return "1-0"
         def close(self):
             pass
 
@@ -305,6 +308,9 @@ def test_poller_reuses_and_closes_redis_client_and_stops_claiming(monkeypatch):
             event.set()
         return 1
 
+    monkeypatch.setattr(publisher, "SessionLocal", FakeDB)
+    monkeypatch.setattr(publisher, "log_outbox_health", lambda _: None)
+    monkeypatch.setattr(publisher, "reconcile_published_batch", lambda *a, **kw: (None, 0))
     monkeypatch.setattr(publisher, "publish_pending_batch", one_poll)
     publisher.main(stop_event=event, install_signals=False)
     assert calls == [client, client]
@@ -354,15 +360,16 @@ def test_sigterm_sets_shutdown_event_and_deadline(monkeypatch):
 
 
 def test_record_serialization_failure_spends_retry_without_stalling_newer_events(monkeypatch):
-    claims = [(1, "bad", "t1", {"x": 1}), (2, "good", "t2", {"x": 2})]
+    claims = [(1, "bad", "t1", {"event_id": "bad", "x": 1}), (2, "good", "t2", {"event_id": "good", "x": 2})]
     published, failures = [], []
-    claims[0] = (1, "bad", "t1", {"bad": object()})
+    claims[0] = (1, "bad", "t1", {"event_id": "bad", "bad": object()})
 
     class SelectiveRedis:
         def eval(self, _script, _key_count, _stream, _index, event_id, _payload):
             if event_id == "bad":
                 raise ResponseError("ERR invalid event payload")
             published.append(event_id)
+            return "1-0"
         def close(self):
             pass
 
@@ -376,7 +383,7 @@ def test_record_serialization_failure_spends_retry_without_stalling_newer_events
 
 
 def test_redis_response_error_is_infrastructure_failure(monkeypatch):
-    claims = [(1, "evt-1", "t1", {"x": 1}), (2, "evt-2", "t2", {"x": 2})]
+    claims = [(1, "evt-1", "t1", {"event_id": "evt-1", "x": 1}), (2, "evt-2", "t2", {"event_id": "evt-2", "x": 2})]
     released = []
 
     class RedisReject:
@@ -407,6 +414,7 @@ def test_slow_redis_operation_has_live_claim_renewed_before_publish(monkeypatch)
             timeline.append("xadd-start")
             time.sleep(0.02)
             timeline.append("xadd-finish")
+            return "1-0"
         def close(self):
             pass
 
@@ -434,8 +442,366 @@ def test_publisher_sends_atomic_reconciliation_script_without_trim_options(monke
             return b"1-0"
 
     monkeypatch.setattr(publisher.settings, "redis_stream_key", "test:stream")
-    assert publisher.ensure_event_published(RedisCapture(), "evt-1", {"text": "safe"}) == "1-0"
+    assert publisher.ensure_event_published(RedisCapture(), "evt-1", {"event_id": "evt-1", "text": "safe"}) == "1-0"
     assert calls[0][0] == publisher.ENSURE_EVENT_SCRIPT
     assert calls[0][1:4] == (2, "test:stream", "test:stream:event-index")
     assert calls[0][4] == "evt-1"
     assert "MAXLEN" not in calls[0][0]
+
+def _delivery(event_id="evt"):
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    event = publisher.CanonicalVoiceEvent(
+        event_id=event_id, tenant_id="t", conversation_id="c", agent_id="agent", sequence_no=1,
+        speaker="agent", text="private transcript", occurred_at=now, received_at=now,
+    )
+    return event.model_dump(mode="json"), publisher.VoiceEvent(**event.model_dump())
+
+
+@pytest.mark.parametrize("fault", ["missing", "text", "tenant_id", "event_id", "malformed"])
+def test_reconciliation_repeatedly_rejects_invalid_source_without_appending(monkeypatch, caplog, fault):
+    from unittest.mock import Mock
+
+    payload, source = _delivery()
+    if fault == "missing":
+        source = None
+    elif fault == "malformed":
+        del payload["received_at"]
+    else:
+        payload[fault] = "changed"
+    db = FakeDB()
+    db.execute = Mock(return_value=FakeResult([(9, "evt", payload, None, source)]))
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    client = Mock()
+    for _ in range(2):
+        assert publisher.reconcile_published_batch(client) == (9, 0)
+    assert not client.mock_calls
+    assert len(caplog.records) == 2
+    assert all(record.record_id == 9 and record.reason for record in caplog.records)
+    assert "outbox_integrity_review" in caplog.text
+    assert "private transcript" not in caplog.text
+
+
+@pytest.mark.parametrize("fault", ["missing", "mismatch", "valid"])
+def test_forced_repair_rechecks_source_after_cursor_check(monkeypatch, caplog, fault):
+    from unittest.mock import Mock
+
+    payload, original = _delivery()
+    _, current = _delivery()
+    if fault == "missing":
+        current = None
+    elif fault == "mismatch":
+        current.text = "different"
+    db = FakeDB()
+    db.execute = Mock(return_value=FakeResult([(7, "evt", payload, None, original)]))
+    db.scalar = Mock(side_effect=[None, current])
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    client = Mock()
+    client.eval.side_effect = ["10-0", "11-0"]
+    client.xinfo_groups.return_value = [
+        {"name": publisher.settings.consumer_group_name, "last-delivered-id": "10-0"},
+    ]
+    client.xpending_range.return_value = []
+    assert publisher.reconcile_published_batch(client) == (7, int(fault == "valid"))
+    if fault == "valid":
+        assert client.eval.call_count == 2
+        assert client.eval.call_args.args[-1] == "10-0"
+    else:
+        assert client.eval.call_count == 1
+        assert "outbox_integrity_review" in caplog.text
+        assert "outbox_skipped_entry_repaired" not in caplog.text
+
+
+@pytest.mark.parametrize("cursor,pending,outcomes,repair", [
+    ("9-0", False, [], False),
+    ("10-0", True, [], False),
+    ("10-0", False, ["processed"], False),
+    ("11-0", False, [None, 1], False),
+    ("11-0", False, [None, None], True),
+])
+def test_repair_only_skipped_without_durable_outcome(monkeypatch, cursor, pending, outcomes, repair):
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.xinfo_groups.return_value = [{"name": publisher.settings.consumer_group_name,
+                                        "last-delivered-id": cursor}]
+    client.xpending_range.return_value = [1] if pending else []
+    db = FakeDB()
+    payload, source = _delivery()
+    if outcomes == [None, 1]:
+        db.result_batches.append([_terminal(payload)])
+    db.scalar = Mock(side_effect=[None, source] if repair else outcomes[:1])
+    client.eval.return_value = "11-0"
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    publisher._repair_skipped_entry(client, "evt", payload, "10-0")
+    assert db.scalar.call_count + len(db.statements) == len(outcomes) + int(repair)
+    assert client.eval.call_count == int(repair)
+    if repair:
+        assert client.eval.call_args.args[-1] == "10-0"
+
+
+def test_reconciliation_bad_entry_does_not_block_next_record(monkeypatch, caplog):
+    from unittest.mock import Mock
+
+    a, source_a = _delivery("a")
+    b, source_b = _delivery("b")
+    db = FakeDB()
+    db.execute = Mock(return_value=FakeResult([(1, "a", a, "processed", source_a), (2, "b", b, "processed", source_b)]))
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    client = Mock()
+    client.eval.side_effect = [ResponseError("bad index"), "2-0"]
+    stats = publisher.ReconciliationStats()
+    assert publisher.reconcile_published_batch(client, through_id=2, stats=stats) == (2, 1)
+    assert (stats.examined, stats.reconciled, stats.errors) == (2, 1, 1)
+    assert client.eval.call_count == 2
+    assert "outbox_reconciliation_failed record_id=1" in caplog.text
+    query = str(compiled(db.execute.call_args.args[0]))
+    assert "outbox_records.id <=" in query
+    assert "LEFT OUTER JOIN voice_events ON voice_events.event_id = outbox_records.event_id" in query
+    client.xinfo_groups.assert_not_called()  # Processed receipts never trigger forced delivery.
+
+
+def test_reconciliation_transport_failure_retries_same_page(monkeypatch):
+    from unittest.mock import Mock
+
+    db = FakeDB()
+    payload, source = _delivery()
+    db.execute = Mock(return_value=FakeResult([(4, "evt", payload, "processed", source)]))
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    client = Mock()
+    client.eval.side_effect = [publisher.RedisTimeoutError(), "4-0"]
+    with pytest.raises(publisher.RedisTimeoutError):
+        publisher.reconcile_published_batch(client, after_id=3)
+    assert publisher.reconcile_published_batch(client, after_id=3) == (4, 1)
+    assert client.eval.call_args_list[0] == client.eval.call_args_list[1]
+
+
+def test_health_snapshot_exposes_missing_receipts(monkeypatch, caplog):
+    from unittest.mock import Mock
+
+    db = FakeDB()
+    oldest = datetime.now(timezone.utc)
+    db.execute = Mock(side_effect=[FakeResult([]), Mock(one=lambda: (2, oldest, 1)),
+                                   Mock(one=lambda: (3, 4)), Mock(one=lambda: (5, 6))])
+    db.scalar = Mock(side_effect=[0, None])
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    client = Mock()
+    client.xlen.return_value = 4
+    client.xpending.return_value = {"pending": 0}
+    with caplog.at_level("INFO"):
+        publisher.log_outbox_health(client)
+    assert '"published_without_receipt": 2' in caplog.text
+    assert '"published_with_unsuccessful_receipt": 1' in caplog.text
+    assert '"dead_lettered_receipts": 3' in caplog.text
+    assert '"failed_evaluation_receipts": 4' in caplog.text
+    assert '"integrity_dead_letters_total": 5' in caplog.text
+    assert '"exhausted_dead_letters_total": 6' in caplog.text
+    assert oldest.isoformat() in caplog.text
+
+
+@pytest.mark.parametrize("status,evaluation,error,expected", [
+    ("processed", "evaluated", None, "processed"),
+    ("processed", "no_active_policy", None, "processed"),
+    ("processed_with_errors", "failed", None, "review"),
+    ("processed", "failed", None, "review"),
+    ("dead_lettered", "not_started", "canonical_event_mismatch", None),
+    ("dead_lettered", "not_started", "other", "review"),
+])
+def test_receipt_disposition_requires_success_or_audited_recovery(monkeypatch, status, evaluation, error, expected):
+    from unittest.mock import Mock
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+
+    with _receipt_tables() as (engine, receipts, letters, _runs):
+        with engine.begin() as db:
+            db.execute(receipts.insert().values(
+                event_id="evt", tenant_id="t", conversation_id="c", sequence_no=1,
+                first_stream_message_id="1-0", payload_sha256="a" * 64,
+                status=status, evaluation_status=evaluation, error_class=error, error_detail="mismatch",
+            ))
+            query = select(publisher._receipt_disposition()).where(
+                publisher.ProcessingReceipt.event_id == "evt",
+            )
+            if status == "dead_lettered":
+                assert db.execute(query).scalar_one() == "review"
+            db.execute(letters.insert().values(
+                stream_message_id="1-0", event_id="evt", error_class="canonical_event_mismatch",
+                error_detail="mismatch", payload_sha256="b" * 64, tenant_id="t", conversation_id="c", sequence_no=1,
+            ))
+            assert db.execute(query).scalar_one() == expected
+
+        payload, source = _delivery()
+        sessions = sessionmaker(bind=engine)
+        # SQLite drops timezone offsets. Substitute only the authoritative row.
+        original_scalar = sessions.class_.scalar
+
+        def scalar(session, statement):
+            if statement.column_descriptions[0]["entity"] is publisher.VoiceEvent:
+                return source
+            return original_scalar(session, statement)
+
+        monkeypatch.setattr(sessions.class_, "scalar", scalar)
+        monkeypatch.setattr(publisher, "SessionLocal", sessions)
+        client = Mock()
+        client.xinfo_groups.return_value = [
+            {"name": publisher.settings.consumer_group_name, "last-delivered-id": "1-0"},
+        ]
+        client.xpending_range.return_value = []
+        client.eval.return_value = "2-0"
+        publisher._repair_skipped_entry(client, "evt", payload, "1-0")
+        assert client.eval.call_count == int(expected is None)
+
+
+@contextmanager
+def _receipt_tables():
+    import json
+
+    from sqlalchemy import Column, Integer, JSON, MetaData, String, Table, create_engine, event
+
+    metadata = MetaData()
+    receipts = publisher.ProcessingReceipt.__table__.to_metadata(metadata)
+    letters = publisher.ConsumerDeadLetter.__table__.to_metadata(metadata)
+    letters.c.event_metadata.type = JSON()
+    runs = Table("evaluation_runs", metadata, Column("id", Integer, primary_key=True),
+                 Column("event_id", String), Column("status", String))
+    engine = create_engine("sqlite://")
+
+    # Only emulate JSONB inspection for local query tests. PostgreSQL locking
+    # and permissions are tested separately against the disposable service.
+    @event.listens_for(engine, "connect")
+    def json_helpers(connection, _record):
+        connection.create_function("jsonb_typeof", 1, lambda raw: "object" if isinstance(json.loads(raw), dict) else "other")
+        connection.create_function("jsonb_exists", 2, lambda raw, key: key in json.loads(raw))
+
+    try:
+        metadata.create_all(engine)
+        yield engine, receipts, letters, runs
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("conflict", [
+    {"tenant_id": "other"}, {"conversation_id": "other"}, {"sequence_no": 2},
+    {"tenant_id": None}, {"event_id": "other"}, {"stream_message_id": "2-0"},
+    {"error_detail": "other"}, {"event_metadata": {"receipt_recovery": {}}},
+    {"payload_sha256": "x" * 64},
+])
+def test_recovery_rejects_inconsistent_evidence(conflict):
+    from sqlalchemy import select
+
+    with _receipt_tables() as (engine, receipts, letters, _runs), engine.begin() as db:
+        db.execute(receipts.insert().values(
+            event_id="evt", tenant_id="t", conversation_id="c", sequence_no=1,
+            first_stream_message_id="1-0", payload_sha256="a" * 64, status="dead_lettered",
+            evaluation_status="not_started", error_class="canonical_event_mismatch", error_detail="mismatch",
+        ))
+        db.execute(letters.insert().values({
+            "stream_message_id": "1-0", "event_id": "evt", "error_class": "canonical_event_mismatch",
+            "error_detail": "mismatch", "payload_sha256": "b" * 64, "tenant_id": "t",
+            "conversation_id": "c", "sequence_no": 1, **conflict,
+        }))
+        assert db.execute(select(publisher._receipt_disposition())).scalar_one() == "review"
+
+
+@pytest.mark.parametrize("status", ["failed", "completed", "pending_evidence"])
+def test_any_evaluation_for_this_event_blocks_recovery(status):
+    from sqlalchemy import select
+
+    with _receipt_tables() as (engine, receipts, letters, runs), engine.begin() as db:
+        db.execute(receipts.insert().values(
+            event_id="evt", tenant_id="t", conversation_id="c", sequence_no=1,
+            first_stream_message_id="1-0", payload_sha256="a" * 64, status="dead_lettered",
+            evaluation_status="not_started", error_class="canonical_event_mismatch", error_detail="mismatch",
+        ))
+        db.execute(letters.insert().values(
+            stream_message_id="1-0", event_id="evt", error_class="canonical_event_mismatch",
+            error_detail="mismatch", payload_sha256="b" * 64, tenant_id="t", conversation_id="c", sequence_no=1,
+        ))
+        query = select(publisher._receipt_disposition())
+        db.execute(runs.insert().values(event_id="unrelated", status=status))
+        assert db.execute(query).scalar_one() is None
+        db.execute(runs.insert().values(event_id="evt", status=status))
+        assert db.execute(query).scalar_one() == "review"
+
+
+def _terminal(payload):
+    from src.workers.delivery import canonical_digest
+
+    return publisher.ConsumerDeadLetter(
+        event_id="evt", error_class=publisher.EXHAUSTED, stream_message_id="99-0",
+        event_metadata={"canonical_sha256": canonical_digest(publisher.CanonicalVoiceEvent.model_validate(payload))},
+    )
+
+
+@pytest.mark.parametrize("corrupt", [True, False])
+def test_terminal_evidence_survives_stream_loss_but_corrupt_copy_cannot_suppress(monkeypatch, corrupt):
+    from unittest.mock import Mock
+
+    payload, source = _delivery()
+    letter = _terminal({**payload, "text": "different"} if corrupt else payload)
+    db = FakeDB([[letter], [letter]])
+    db.execute = Mock(return_value=FakeResult([(1, "evt", payload, None, source)]))
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    client = Mock()
+    client.eval.return_value = "1-0"
+    client.xinfo_groups.return_value = []
+    for _ in range(2):
+        assert publisher.reconcile_published_batch(client) == (1, int(corrupt))
+    assert client.eval.call_count == 2 * int(corrupt)
+
+
+@pytest.mark.parametrize("event_id,payload", [(None, {}), ("", {"event_id": ""}), ("evt", {}), ("evt", {"event_id": ""})])
+def test_missing_event_identity_never_published(event_id, payload):
+    from unittest.mock import Mock
+
+    client = Mock()
+    with pytest.raises(ValueError):
+        publisher.ensure_event_published(client, event_id, payload)
+    client.eval.assert_not_called()
+    assert not publisher._valid_repair_source(event_id, payload, _delivery()[1])
+
+
+def test_huge_publisher_failure_counts_saturate():
+    for count in (1026, 1000000, 10**100):
+        assert publisher.retry_delay(count) == publisher.settings.outbox_backoff_max_seconds
+
+
+def test_redis_health_failure_is_visible_without_error_body(monkeypatch, caplog):
+    from unittest.mock import Mock
+
+    db = FakeDB()
+    db.execute = Mock(side_effect=[FakeResult([]), Mock(one=lambda: (0, None, 0)),
+                                   Mock(one=lambda: (0, 0)), Mock(one=lambda: (0, 0))])
+    db.scalar = Mock(side_effect=[0, None])
+    monkeypatch.setattr(publisher, "SessionLocal", lambda: db)
+    client = Mock()
+    client.xlen.side_effect = publisher.RedisConnectionError("private transcript")
+    publisher.log_outbox_health(client)
+    assert '"redis_health_query_failed": true' in caplog.text
+    assert '"redis_stream_length": null' in caplog.text
+    assert "private transcript" not in caplog.text
+
+
+def test_terminal_claim_retry_does_not_publish_after_lease_loss(monkeypatch):
+    payload, _ = _delivery()
+    row = FakeRecord(event_id="evt", payload=payload)
+    db = FakeDB([[row], [], [_terminal(payload)]])
+    monkeypatch.setattr(publisher.SessionLocal, "begin", lambda: db)
+    assert publisher.claim_pending_batch(2) == []
+    assert row.status == "failed" and row.last_error == publisher.EXHAUSTED
+    assert row.claim_token is row.claimed_until is None
+
+
+def test_legacy_terminal_evidence_requires_matching_wire_digest():
+    import hashlib
+    import json
+
+    payload, _ = _delivery()
+    letter = _terminal(payload)
+    letter.event_metadata = {}
+    wire = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    letter.payload_sha256 = hashlib.sha256(wire).hexdigest()
+    assert publisher.terminal_match([letter], "evt", payload) is letter
+    assert publisher.terminal_match([letter], "evt", {**payload, "text": "changed"}) is None
+    letter.event_metadata = {"canonical_sha256": None}
+    assert publisher.terminal_match([letter], "evt", payload) is None

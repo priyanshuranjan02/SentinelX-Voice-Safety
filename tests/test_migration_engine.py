@@ -90,8 +90,8 @@ def test_programmatic_alembic_connection_requires_migrator_identity():
         def __init__(self, role):
             self.role = role
 
-        def scalar_one(self):
-            return self.role
+        def one(self):
+            return self.role, self.role
 
     migration_engine.validate_migration_connection(
         FakeConnection("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx")
@@ -133,8 +133,8 @@ def _sqlite_migration_engine(monkeypatch, tmp_path):
 
     @event.listens_for(engine, "before_cursor_execute", retval=True)
     def emulate_postgres_identity(_conn, _cursor, statement, parameters, _context, _many):
-        if statement == "SELECT current_user":
-            statement = "SELECT 'sentinelx_migrator'"
+        if statement == "SELECT session_user, current_user":
+            statement = "SELECT 'sentinelx_migrator', 'sentinelx_migrator'"
         return statement, parameters
 
     return engine

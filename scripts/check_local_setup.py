@@ -89,7 +89,7 @@ def validate_local_setup(values: dict[str, str]) -> list[str]:
         problems.append("POSTGRES_ADMIN_DATABASE_URL must be a completed local admin URL for DATABASE_NAME")
     if values.get("REQUIRE_SAFE_RUNTIME_ROLE", "true").lower() != "true":
         problems.append("local Compose run requires REQUIRE_SAFE_RUNTIME_ROLE=true")
-    if values.get("APP_ENV", "development").strip().lower() not in {"development", "dev"}:
+    if values.get("APP_ENV", "").strip().lower() not in {"development", "dev"}:
         problems.append("make run is restricted to APP_ENV=development")
     return problems
 

@@ -66,7 +66,16 @@ def test_offline_alembic_accepts_migrator_and_runs_without_database_connection(m
     output = config.output_buffer
     command.upgrade(config, "head", sql=True)
     generated = output.getvalue()
+    assert (
+        "CREATE INDEX ix_dead_letter_event_error ON consumer_dead_letters (event_id, error_class)"
+        in generated
+    )
     assert "CREATE TABLE voice_events" in generated
+    assert "CREATE FUNCTION sentinelx_reject_voice_event_mutation() RETURNS trigger" in generated
+    assert (
+        "CREATE TRIGGER trg_voice_events_append_only BEFORE UPDATE OR DELETE ON voice_events "
+        "FOR EACH ROW EXECUTE FUNCTION sentinelx_reject_voice_event_mutation()"
+    ) in generated
     assert "CREATE TABLE outbox_records" in generated
     assert "CREATE TABLE conversations" in generated
     assert "CREATE TABLE policy_versions" in generated
@@ -90,6 +99,10 @@ def test_offline_alembic_accepts_migrator_and_runs_without_database_connection(m
     assert "CREATE TABLE conversation_evaluation_replay_facts" in generated
     assert "trg_conversation_evaluation_replays_append_only" in generated
     assert "0008_fact_evaluation_replay" in generated
+    assert "ALTER TABLE operator_sessions ADD COLUMN authentication_method VARCHAR(64)" in generated
+    assert "ALTER TABLE operator_sessions ADD COLUMN auth_policy_version VARCHAR(64)" in generated
+    assert "UPDATE operator_sessions SET authentication_method" not in generated
+    assert "UPDATE operator_sessions SET auth_policy_version" not in generated
 
 
 @pytest.mark.parametrize("username", ["sentinelx_runtime", "sentinelx_api", "sentinelx_admin"])
@@ -184,6 +197,33 @@ def test_injected_online_connection_rejects_mismatched_authenticated_role_before
     assert not migrations_called
 
 
+def test_injected_online_connection_rejects_different_session_user_before_migrations(monkeypatch):
+    from src.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "migration_database_url",
+        SecretStr("postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx"),
+    )
+    migrations_called = False
+
+    def migrations_must_not_run():
+        nonlocal migrations_called
+        migrations_called = True
+
+    monkeypatch.setattr(context, "run_migrations", migrations_must_not_run)
+    config = _config()
+    config.attributes["connection"] = _InjectedConnection(
+        "postgresql+psycopg://sentinelx_migrator:secret@localhost/sentinelx",
+        actual_role="sentinelx_migrator",
+        session_role="sentinelx_admin",
+    )
+
+    with pytest.raises(RuntimeError, match="must authenticate as PostgreSQL role"):
+        command.upgrade(config, "head")
+    assert not migrations_called
+
+
 def test_injected_online_connection_identity_query_failure_fails_closed(monkeypatch):
     from src.core.config import settings
 
@@ -242,9 +282,10 @@ class _InjectedEngine:
 
 
 class _InjectedConnection:
-    def __init__(self, url, *, actual_role=None, query_error=None, result_error=None):
+    def __init__(self, url, *, actual_role=None, session_role=None, query_error=None, result_error=None):
         self.engine = _InjectedEngine(url)
         self.actual_role = actual_role or self.engine.url.username
+        self.session_role = session_role or self.actual_role
         self.query_error = query_error
         self.result_error = result_error
 
@@ -252,18 +293,19 @@ class _InjectedConnection:
         return None
 
     def execute(self, statement):
-        assert str(statement) == "SELECT current_user"
+        assert str(statement) == "SELECT session_user, current_user"
         if self.query_error is not None:
             raise self.query_error
-        return _InjectedResult(self.actual_role, self.result_error)
+        return _InjectedResult(self.session_role, self.actual_role, self.result_error)
 
 
 class _InjectedResult:
-    def __init__(self, role, result_error=None):
-        self.role = role
+    def __init__(self, session_role, effective_role, result_error=None):
+        self.session_role = session_role
+        self.effective_role = effective_role
         self.result_error = result_error
 
-    def scalar_one(self):
+    def one(self):
         if self.result_error is not None:
             raise self.result_error
-        return self.role
+        return self.session_role, self.effective_role

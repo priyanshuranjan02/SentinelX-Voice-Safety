@@ -16,7 +16,7 @@ from src.db.migration_engine import create_migration_engine, MIGRATOR_ROLE  # no
 from postgres_test_support import install_test_search_path, validate_test_database_url  # noqa: E402
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
-ALEMBIC_HEAD = "0014_operator_sessions"
+ALEMBIC_HEAD = "0016_voice_events_append_only"
 ALLOW_NONDISPOSABLE_TEST_DATABASE = os.getenv("ALLOW_NONDISPOSABLE_TEST_DATABASE") == "1"
 pytestmark = pytest.mark.skipif(
     not TEST_DATABASE_URL,
@@ -677,3 +677,72 @@ def test_operator_access_event_update_guard_migration_downgrades_and_reapplies(l
     assert trigger_exists() is False
     run_upgrade(connection, schema, "head")
     assert trigger_exists() is True
+
+
+def test_delivery_lookup_preserves_history_across_upgrade_and_downgrade(legacy_database):
+    connection, schema = legacy_database
+    run_upgrade(connection, schema, "0014_operator_sessions")
+    connection.execute(text(
+        "INSERT INTO consumer_dead_letters (stream_message_id,payload_sha256,event_metadata,error_class,error_detail) "
+        "VALUES ('1-0',:digest,'{}','malformed_event','bad envelope')"
+    ), {"digest": "a" * 64})
+    connection.commit()
+    for migrate, target in ((run_upgrade, "head"), (run_downgrade, "0014_operator_sessions")):
+        migrate(connection, schema, target)
+        indexes = {idx["name"]: idx["column_names"] for idx in inspect(connection).get_indexes("consumer_dead_letters")}
+        assert indexes.get("ix_dead_letter_event_error") == (["event_id", "error_class"] if target == "head" else None)
+        assert connection.scalar(text("SELECT payload_sha256 FROM consumer_dead_letters")) == "a" * 64
+
+
+def test_voice_event_guard_preserves_existing_rows_and_rejects_owner_dml(legacy_database):
+    from src.operators.access import require_migrator_owned_integrity_tables
+
+    connection, schema = legacy_database
+    run_upgrade(connection, schema, "0015_delivery_lookup")
+    connection.execute(text(
+        "INSERT INTO voice_events (event_id,tenant_id,conversation_id,agent_id,sequence_no,"
+        "speaker,text,occurred_at,received_at) VALUES "
+        "('original','tenant','conversation','agent',1,'agent','preserved',now(),now())"
+    ))
+    read_event = text("SELECT * FROM voice_events WHERE event_id='original'")
+    original = connection.execute(read_event).one()
+    connection.commit()
+
+    catalog = text(
+        "SELECT pg_get_userbyid(c.relowner), pg_get_userbyid(p.proowner), t.tgenabled, "
+        "pg_get_triggerdef(t.oid) FROM pg_trigger t "
+        "JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_proc p ON p.oid=t.tgfoid "
+        "WHERE c.relnamespace=to_regnamespace(:schema) AND p.pronamespace=c.relnamespace "
+        "AND c.relname='voice_events' AND t.tgname='trg_voice_events_append_only' "
+        "AND NOT t.tgisinternal AND p.proname='sentinelx_reject_voice_event_mutation'"
+    )
+    run_upgrade(connection, schema, "head")
+    table_owner, function_owner, enabled, definition = connection.execute(catalog, {"schema": schema}).one()
+    assert table_owner == function_owner == MIGRATOR_ROLE
+    assert enabled == "O"
+    assert "BEFORE DELETE OR UPDATE" in definition or "BEFORE UPDATE OR DELETE" in definition
+    assert "FOR EACH ROW" in definition
+    require_migrator_owned_integrity_tables(
+        connection, schema=schema, tables=("voice_events",), sequences=("voice_events_id_seq",),
+        trigger_functions=(("sentinelx_reject_voice_event_mutation", "voice_events"),),
+    )
+    for statement in (
+        "UPDATE voice_events SET text='changed' WHERE event_id='original'",
+        "DELETE FROM voice_events WHERE event_id='original'",
+    ):
+        with pytest.raises(DBAPIError, match="voice events are append-only") as error:
+            with connection.begin_nested():
+                connection.execute(text(statement))
+        assert error.value.orig.sqlstate == "23514"
+        assert connection.execute(read_event).one() == original
+
+    run_downgrade(connection, schema, "0015_delivery_lookup")
+    assert connection.execute(catalog, {"schema": schema}).first() is None
+    assert connection.scalar(text(
+        "SELECT to_regprocedure(:signature)"
+    ), {"signature": f"{schema}.sentinelx_reject_voice_event_mutation()"}) is None
+    assert connection.execute(read_event).one() == original
+    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0015_delivery_lookup"
+    run_upgrade(connection, schema, "head")
+    assert connection.execute(catalog, {"schema": schema}).one()[:2] == (MIGRATOR_ROLE, MIGRATOR_ROLE)
+    assert connection.execute(read_event).one() == original

@@ -23,7 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.core.config import settings
-from src.core.redis_client import create_redis_client
+from src.core.redis_client import create_redis_client as _redis_client
 from src.db.models import (
     ConsumerDeadLetter,
     ProcessingReceipt,
@@ -31,8 +31,12 @@ from src.db.models import (
 )
 from src.db.runtime_preflight import preflight_runtime_database
 from src.db.session import SessionLocal, engine
-from src.policies.processing import evaluate_receipt
+from src.policies.processing import evaluate_receipt, recoverable_mismatch_evidence
 from src.schemas.events import CanonicalVoiceEvent
+from src.workers.canonical_event import canonical_event_from_db, same_canonical_event
+from src.workers.delivery import (
+    EXHAUSTED, canonical_digest, retry_backoff, stream_id, terminal_letters, terminal_match,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,11 +91,18 @@ class ProcessOutcome:
         return self.pending_evaluation_count > 0
 
 
+def create_redis_client() -> Redis:
+    # Decode per entry so one invalid byte cannot discard a whole read/claim.
+    client = _redis_client(decode_responses=False)
+    # redis-py URL query options take precedence over keyword arguments.
+    if client.connection_pool.get_encoder().decode_responses:
+        client.close()
+        raise ValueError("Consumer Redis URL must not override binary response handling")
+    return client
+
+
 def retry_delay(failure_count: int) -> float:
-    return min(
-        settings.consumer_backoff_base_seconds * 2 ** max(0, failure_count - 1),
-        settings.consumer_backoff_max_seconds,
-    )
+    return retry_backoff(settings.consumer_backoff_base_seconds, settings.consumer_backoff_max_seconds, failure_count)
 
 
 def ensure_consumer_group(client: Redis) -> None:
@@ -107,34 +118,35 @@ def ensure_consumer_group(client: Redis) -> None:
             raise
 
 
-def _validation_detail(exc: ValidationError) -> str:
-    # Do not persist/log pydantic's `input` field: it may include transcript text.
-    return "; ".join(
-        f"{'.'.join(str(part) for part in error['loc'])}:{error['type']}"
-        for error in exc.errors(include_input=False)[:8]
-    )[:1000]
+def _safe_text(value, limit=128):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return None
+    return value[:limit]
 
 
-def _canonical_event_from_db(row: VoiceEvent) -> CanonicalVoiceEvent:
-    return CanonicalVoiceEvent.model_validate(
-        {
-            "schema_version": row.schema_version,
-            "event_type": row.event_type,
-            "event_id": row.event_id,
-            "tenant_id": row.tenant_id,
-            "conversation_id": row.conversation_id,
-            "agent_id": row.agent_id,
-            "sequence_no": row.sequence_no,
-            "speaker": row.speaker,
-            "text": row.text,
-            "occurred_at": row.occurred_at,
-            "received_at": row.received_at,
-        }
-    )
+def _field_digest(fields) -> str:
+    # Hash the complete malformed envelope without retaining invalid bytes.
+    def part(value):
+        raw = value if isinstance(value, bytes) else str(value).encode("utf-8", errors="surrogatepass")
+        return hashlib.sha256(raw).digest()
+
+    pairs = sorted((part(key), part(value)) for key, value in fields.items())
+    return hashlib.sha256(b"".join(key + value for key, value in pairs)).hexdigest()
 
 
-def _same_canonical_event(left: CanonicalVoiceEvent, right: CanonicalVoiceEvent) -> bool:
-    return left.model_dump(mode="json") == right.model_dump(mode="json")
+def _decode_fields(fields):
+    decoded = {}
+    for key, value in fields.items():
+        key = key.decode("utf-8") if isinstance(key, bytes) else key
+        value = value.decode("utf-8") if isinstance(value, bytes) else value
+        if not isinstance(key, str) or not isinstance(value, str) or key in decoded:
+            raise ValueError("invalid stream fields")
+        decoded[key] = value
+    return decoded
 
 
 def _upsert_dead_letter(
@@ -146,37 +158,51 @@ def _upsert_dead_letter(
     error_class: str,
     error_detail: str,
     attempt_count: int = 1,
+    raw_digest: str | None = None,
+    malformed_digest: str | None = None,
 ) -> dict[str, str]:
-    digest = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
+    digest = raw_digest or hashlib.sha256(payload.encode("utf-8", errors="surrogatepass")).hexdigest()
     metadata: dict[str, Any] = {}
     try:
         decoded = json.loads(payload)
         if isinstance(decoded, dict):
             metadata = decoded
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         pass
     event_id = fields.get("event_id") or metadata.get("event_id")
-    safe_event_id = event_id[:128] if isinstance(event_id, str) else None
-    tenant = metadata.get("tenant_id")
-    conversation = metadata.get("conversation_id")
+    safe_event_id = _safe_text(event_id)
+    tenant = _safe_text(metadata.get("tenant_id"))
+    conversation = _safe_text(metadata.get("conversation_id"))
     sequence = metadata.get("sequence_no")
-    if not isinstance(tenant, str):
-        tenant = None
-    if not isinstance(conversation, str):
-        conversation = None
-    if not isinstance(sequence, int) or sequence < 0:
+    if type(sequence) is not int or not 0 <= sequence <= 2147483647:
         sequence = None
-    safe_metadata: dict[str, str | int] = {}
+    identity = json.dumps(
+        [settings.redis_stream_key, stream_message_id, fields.get("event_id"), digest, error_class, malformed_digest],
+        separators=(",", ":"),
+    )
+    delivery_key = hashlib.sha256(identity.encode()).hexdigest()
+    safe_metadata = {"source_message_id": stream_message_id, "delivery_key": delivery_key}
     for key in ("schema_version", "event_type", "agent_id", "speaker", "occurred_at"):
         value = metadata.get(key)
-        if isinstance(value, (str, int)) and not isinstance(value, bool):
-            safe_metadata[key] = str(value)[:256] if isinstance(value, str) else value
+        if _safe_text(value, 256):
+            safe_metadata[key] = value[:256]
+        elif type(value) is int and 0 <= value <= 2147483647:
+            safe_metadata[key] = value
+    if error_class == EXHAUSTED:
+        safe_metadata["canonical_sha256"] = None
+        try:
+            candidate = CanonicalVoiceEvent.model_validate(metadata)
+        except ValidationError:
+            pass
+        else:
+            if candidate.event_id == fields.get("event_id"):
+                safe_metadata["canonical_sha256"] = canonical_digest(candidate)
     now = datetime.now(timezone.utc)
     statement = pg_insert(ConsumerDeadLetter).values(
         stream_message_id=stream_message_id,
         event_id=safe_event_id,
-        tenant_id=tenant[:128] if tenant else None,
-        conversation_id=conversation[:128] if conversation else None,
+        tenant_id=tenant,
+        conversation_id=conversation,
         sequence_no=sequence,
         payload_sha256=digest,
         event_metadata=safe_metadata,
@@ -186,20 +212,26 @@ def _upsert_dead_letter(
         first_seen_at=now,
         last_seen_at=now,
     )
-    db.execute(
-        statement.on_conflict_do_update(
+    # Retain legacy stream-ID lookup for the first observation. A reused ID
+    # must never update another delivery. Hex keys cannot be Redis numeric IDs.
+    for storage_key in (stream_message_id, delivery_key):
+        insert = statement.values(stream_message_id=storage_key)
+        result = db.execute(insert.on_conflict_do_update(
             index_elements=["stream_message_id"],
+            where=ConsumerDeadLetter.event_metadata["delivery_key"].astext == delivery_key,
             set_={
-                "attempt_count": func.greatest(
-                    ConsumerDeadLetter.attempt_count + 1, max(1, attempt_count)
-                ),
+                "attempt_count": func.greatest(ConsumerDeadLetter.attempt_count + 1, max(1, attempt_count)),
                 "last_seen_at": now,
             },
-        )
-    )
+        ).returning(ConsumerDeadLetter.id))
+        if result.scalar_one_or_none() is not None:
+            break
+    else:
+        raise RuntimeError("dead-letter identity conflict")
     return {
         "source_stream": settings.redis_stream_key,
         "source_message_id": stream_message_id,
+        "delivery_key": delivery_key,
         "event_id": safe_event_id or "",
         "tenant_id": tenant or "",
         "conversation_id": conversation or "",
@@ -223,6 +255,20 @@ def process_message(
     """
     if fields is None:
         return ProcessOutcome(acknowledge=False)
+    try:
+        fields = _decode_fields(fields)
+    except (ValueError, TypeError):
+        raw = fields.get(b"payload", fields.get("payload", b""))
+        if not isinstance(raw, bytes):
+            raw = str(raw).encode("utf-8", errors="surrogatepass")
+        with session_factory.begin() as db:
+            dead_letter = _upsert_dead_letter(
+                db, stream_message_id=stream_message_id, fields={}, payload="",
+                raw_digest=hashlib.sha256(raw).hexdigest(),
+                malformed_digest=_field_digest(fields),
+                error_class="invalid_stream_fields", error_detail="invalid stream encoding or fields",
+            )
+        return ProcessOutcome(True, dead_letter=dead_letter)
     payload = fields.get("payload", "")
     stream_event_id = fields.get("event_id", "")
     try:
@@ -230,21 +276,18 @@ def process_message(
         if not isinstance(parsed, dict):
             raise ValueError("payload must be a JSON object")
         canonical = CanonicalVoiceEvent.model_validate(parsed)
-        if stream_event_id and stream_event_id != canonical.event_id:
+        if not _safe_text(stream_event_id) or not stream_event_id.strip() or stream_event_id != canonical.event_id:
             raise ValueError("stream event_id does not match payload event_id")
-    except ValidationError as exc:
-        details = _validation_detail(exc)
+    except ValidationError:
+        details = "invalid canonical event"
         with session_factory.begin() as db:
             dead_letter = _upsert_dead_letter(
                 db, stream_message_id=stream_message_id, fields=fields, payload=payload,
                 error_class="event_validation_error", error_detail=details or "invalid canonical event",
             )
         return ProcessOutcome(True, dead_letter=dead_letter)
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        detail = "invalid event envelope" if isinstance(exc, (json.JSONDecodeError, TypeError)) else str(exc)
-        # Only allowlisted structural messages reach persistent diagnostics.
-        if "event_id" not in detail and "JSON object" not in detail:
-            detail = "invalid event envelope"
+    except (TypeError, ValueError, RecursionError):
+        detail = "invalid event envelope"
         with session_factory.begin() as db:
             dead_letter = _upsert_dead_letter(
                 db, stream_message_id=stream_message_id, fields=fields, payload=payload,
@@ -252,10 +295,36 @@ def process_message(
             )
         return ProcessOutcome(True, dead_letter=dead_letter)
 
-    canonical_json = canonical.model_dump_json()
-    payload_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    payload_hash = canonical_digest(canonical)
     now = datetime.now(timezone.utc)
     with session_factory.begin() as db:
+        # Never let untrusted Redis content claim the unique event ID.
+        source_event = db.scalar(
+            select(VoiceEvent).where(VoiceEvent.event_id == canonical.event_id)
+        )
+        if source_event is None or not same_canonical_event(canonical, canonical_event_from_db(source_event)):
+            existing = db.scalar(
+                select(ProcessingReceipt.id).where(ProcessingReceipt.event_id == canonical.event_id)
+            )
+            dead_letter = _upsert_dead_letter(
+                db, stream_message_id=stream_message_id, fields=fields, payload=payload,
+                error_class="event_id_payload_conflict" if existing else "canonical_event_mismatch",
+                error_detail="Redis event does not match the persisted canonical event",
+            )
+            return ProcessOutcome(True, dead_letter=dead_letter)
+
+        # A restored pending entry can outlive the original DLQ XADD/XACK.
+        terminal = terminal_match(
+            terminal_letters(db, [canonical.event_id]).get(canonical.event_id), canonical.event_id, parsed,
+        )
+        if terminal is not None:
+            dead_letter = _upsert_dead_letter(
+                db, stream_message_id=stream_message_id, fields=fields, payload=payload,
+                error_class=EXHAUSTED, error_detail="event processing exceeded the configured delivery attempt limit",
+                attempt_count=terminal.attempt_count,
+            )
+            return ProcessOutcome(True, duplicate=True, dead_letter=dead_letter)
+
         insert_receipt = pg_insert(ProcessingReceipt).values(
             event_id=canonical.event_id,
             tenant_id=canonical.tenant_id,
@@ -277,7 +346,42 @@ def process_message(
         )
         assert receipt is not None
 
-        if receipt.payload_sha256 != payload_hash or (
+        # Older consumers reserved a receipt before canonical validation. Only
+        # recover a never-evaluated mismatch with independent durable evidence.
+        evidence = None
+        if not inserted and receipt.status == "dead_lettered":
+            evidence = db.scalar(
+                recoverable_mismatch_evidence()
+                .where(ProcessingReceipt.id == receipt.id)
+                .with_for_update(of=ConsumerDeadLetter)
+            )
+            if evidence is None:
+                # Never manufacture missing evidence by dead-lettering the retry
+                # as another original mismatch, even after stream ID reuse.
+                logger.error("Historical receipt %s requires manual review", receipt.id)
+                return ProcessOutcome(acknowledge=False)
+        if evidence is not None:
+            # Archive the normalized digest alongside the untouched raw digest.
+            # Never replace an earlier recovery record or malformed metadata.
+            metadata = evidence.event_metadata
+            if not isinstance(metadata, dict) or "receipt_recovery" in metadata:
+                logger.error("Conflicting recovery evidence for receipt %s", receipt.id)
+                return ProcessOutcome(acknowledge=False)
+            evidence.event_metadata = {
+                **metadata,
+                "receipt_recovery": {
+                    "original_canonical_sha256": receipt.payload_sha256,
+                    "corrected_stream_message_id": stream_message_id,
+                    "recovered_at": now.isoformat(),
+                },
+            }
+            receipt.tenant_id = canonical.tenant_id
+            receipt.conversation_id = canonical.conversation_id
+            receipt.sequence_no = canonical.sequence_no
+            receipt.payload_sha256 = payload_hash
+            receipt.attempt_count += 1
+            receipt.error_class = receipt.error_detail = None
+        elif receipt.payload_sha256 != payload_hash or (
             receipt.tenant_id,
             receipt.conversation_id,
             receipt.sequence_no,
@@ -292,37 +396,10 @@ def process_message(
             )
             return ProcessOutcome(True, dead_letter=dead_letter)
 
-        if not inserted:
+        if not inserted and evidence is None:
             receipt.attempt_count += 1
             receipt.last_processed_at = now
-            if receipt.status == "dead_lettered":
-                dead_letter = _upsert_dead_letter(
-                    db,
-                    stream_message_id=stream_message_id,
-                    fields=fields,
-                    payload=payload,
-                    error_class=receipt.error_class or "canonical_event_mismatch",
-                    error_detail=receipt.error_detail or "canonical event validation failed",
-                )
-                return ProcessOutcome(True, duplicate=True, dead_letter=dead_letter)
             return ProcessOutcome(True, duplicate=True)
-
-        source_event = db.scalar(
-            select(VoiceEvent).where(VoiceEvent.event_id == canonical.event_id)
-        )
-        if source_event is None or not _same_canonical_event(canonical, _canonical_event_from_db(source_event)):
-            receipt.status = "dead_lettered"
-            receipt.error_class = "canonical_event_mismatch"
-            receipt.error_detail = "Redis event does not match the persisted canonical event"
-            dead_letter = _upsert_dead_letter(
-                db,
-                stream_message_id=stream_message_id,
-                fields=fields,
-                payload=payload,
-                error_class=receipt.error_class,
-                error_detail=receipt.error_detail,
-            )
-            return ProcessOutcome(True, dead_letter=dead_letter)
 
         evaluation_status, evaluation_count, pending_count, completed_count, failed_count = evaluate_receipt(
             db, receipt=receipt, event=source_event,
@@ -333,7 +410,6 @@ def process_message(
             "processed_with_errors": "failed",
         }.get(evaluation_status, "evaluated")
         receipt.last_processed_at = now
-        receipt.attempt_count = 1
         return ProcessOutcome(
             True,
             evaluation_count=evaluation_count,
@@ -374,7 +450,7 @@ def _process_and_ack(
                 )
             except Exception:
                 counters.add(processing_failures=1, retry_attempts=1)
-                logger.exception(
+                logger.error(
                     "Could not persist exhausted delivery to dead-letter storage",
                     extra={"stream_message_id": message_id, "delivery_count": deliveries},
                 )
@@ -387,7 +463,15 @@ def _process_and_ack(
             )
             return  # Leave pending; XAUTOCLAIM recovers it after the configured idle time.
 
+    if not outcome.acknowledge:
+        counters.add(retry_attempts=1)
+        logger.warning("Consumer deferred acknowledgement", extra={"stream_message_id": message_id})
+        return
+
+    if outcome.failed_evaluation_count:
+        logger.error("consumer_evaluation_failed stream_id=%s count=%d", message_id, outcome.failed_evaluation_count)
     if outcome.dead_letter is not None:
+        logger.error("consumer_dead_letter class=%s stream_id=%s", outcome.dead_letter.get("error_class"), message_id)
         try:
             client.xadd(
                 settings.consumer_dead_letter_stream,
@@ -395,14 +479,15 @@ def _process_and_ack(
             )
         except Exception:
             counters.add(processing_failures=1, retry_attempts=1)
-            logger.exception("Dead-letter stream append failed", extra={"stream_message_id": message_id})
+            logger.error("Dead-letter stream append failed", extra={"stream_message_id": message_id})
             return
 
     try:
-        client.xack(settings.redis_stream_key, settings.consumer_group_name, message_id)
+        if client.xack(settings.redis_stream_key, settings.consumer_group_name, message_id) == 0:
+            logger.warning("Consumer XACK found no pending entry stream_id=%s", message_id)
     except Exception:
         counters.add(acknowledgement_failures=1)
-        logger.exception(
+        logger.error(
             "Consumer XACK failed after PostgreSQL commit",
             extra={"stream_message_id": message_id, "duplicate_safe": True},
         )
@@ -442,7 +527,7 @@ def _pending_delivery_count(client: Redis, message_id: str) -> int:
         )
         return int(pending[0].get("times_delivered", 0)) if pending else 0
     except Exception:
-        logger.exception("Could not read pending delivery count", extra={"stream_message_id": message_id})
+        logger.error("Could not read pending delivery count", extra={"stream_message_id": message_id})
         return 0
 
 
@@ -457,6 +542,7 @@ def dead_letter_failed_message(
 ) -> ProcessOutcome:
     if fields is None:
         return ProcessOutcome(acknowledge=False)
+    fields = _decode_fields(fields)
     payload = fields.get("payload", "")
     with session_factory.begin() as db:
         dead_letter = _upsert_dead_letter(
@@ -469,6 +555,14 @@ def dead_letter_failed_message(
             attempt_count=attempt_count,
         )
     return ProcessOutcome(True, dead_letter=dead_letter)
+
+
+def _checked_message_id(value):
+    try:
+        return stream_id(value)
+    except ValueError:
+        logger.error("Invalid Redis stream ID; entry left unacknowledged")
+        return None
 
 
 def recover_pending(
@@ -489,7 +583,7 @@ def recover_pending(
         start_id=start_id,
         count=settings.consumer_batch_size,
     )
-    next_id = response[0]
+    next_id = _checked_message_id(response[0]) or "0-0"
     messages = response[1] or []
     deleted_ids = response[2] if len(response) > 2 and response[2] else []
     handled_ids: set[str] = set()
@@ -497,6 +591,9 @@ def recover_pending(
     # Redis 7+ removes these stale IDs from the PEL during XAUTOCLAIM. XACK is an
     # idempotent cleanup if a reference remains; it returns zero if already removed.
     for message_id in deleted_ids:
+        message_id = _checked_message_id(message_id)
+        if message_id is None:
+            continue
         handled_ids.add(message_id)
         logger.warning(
             "Redis XAUTOCLAIM reported a trimmed pending entry",
@@ -507,6 +604,9 @@ def recover_pending(
         _ack_missing_pending(client, message_id, counters)
 
     for message_id, fields in messages:
+        message_id = _checked_message_id(message_id)
+        if message_id is None:
+            continue
         if stop_event is not None and stop_event.is_set():
             break
         if message_id in handled_ids:
@@ -532,7 +632,7 @@ def _ack_missing_pending(client: Redis, message_id: str, counters: ConsumerCount
         client.xack(settings.redis_stream_key, settings.consumer_group_name, message_id)
     except Exception:
         counters.add(acknowledgement_failures=1)
-        logger.exception(
+        logger.error(
             "Could not clear trimmed Redis pending entry",
             extra={"stream_message_id": message_id, "trimmed_pending": True},
         )
@@ -619,7 +719,9 @@ def main(
                     for message_id, fields in messages:
                         if stop_event.is_set():
                             break
-                        _process_and_ack(client, session_factory, message_id, fields, counters)
+                        checked = _checked_message_id(message_id)
+                        if checked is not None:
+                            _process_and_ack(client, session_factory, checked, fields, counters)
                         deadline = shutdown_deadline[0]
                         if deadline is not None and time.monotonic() > deadline:
                             logger.error(
@@ -637,7 +739,7 @@ def main(
                 if isinstance(exc, ResponseError) and "NOGROUP" in str(exc):
                     group_ready = False
                 delay = retry_delay(failures)
-                logger.exception("Consumer poll/recovery failed; backing off", extra={"retry_delay": delay})
+                logger.error("Consumer poll/recovery failed; backing off", extra={"retry_delay": delay})
                 stop_event.wait(delay)
     finally:
         for sig, handler in previous_handlers.items():

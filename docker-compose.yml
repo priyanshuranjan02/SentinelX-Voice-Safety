@@ -1,9 +1,8 @@
 x-runtime-environment: &runtime-environment
     APP_NAME: ${APP_NAME:-SentinelX}
-    APP_ENV: ${APP_ENV:-development}
+    APP_ENV: ${APP_ENV:?Set APP_ENV explicitly}
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
     DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to the non-owner runtime role URL}
-    REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     REDIS_STREAM_KEY: ${REDIS_STREAM_KEY:-sentinelx:voice-events}
     REDIS_SOCKET_TIMEOUT: ${REDIS_SOCKET_TIMEOUT:-2}
     OUTBOX_LEASE_SECONDS: ${OUTBOX_LEASE_SECONDS:-60}
@@ -26,6 +25,10 @@ x-runtime-environment: &runtime-environment
     CONSUMER_BACKOFF_MAX_SECONDS: ${CONSUMER_BACKOFF_MAX_SECONDS:-30}
     CONSUMER_SHUTDOWN_TIMEOUT_SECONDS: ${CONSUMER_SHUTDOWN_TIMEOUT_SECONDS:-15}
     CONSUMER_DEAD_LETTER_STREAM: ${CONSUMER_DEAD_LETTER_STREAM:-sentinelx:voice-events:dead-letter}
+    RISK_MODEL_SCOPE: ${RISK_MODEL_SCOPE:-}
+    RISK_MODEL_SCOPE_ID: ${RISK_MODEL_SCOPE_ID:-}
+    RISK_MODEL_ID: ${RISK_MODEL_ID:-}
+    RISK_MODEL_VERSION: ${RISK_MODEL_VERSION:-}
     PRODUCER_CREDENTIAL_AUTHENTICATION_ENABLED: "false"
     REQUIRE_SAFE_RUNTIME_ROLE: ${REQUIRE_SAFE_RUNTIME_ROLE:-true}
     ALLOW_UNSAFE_RUNTIME_ROLE_FOR_LOCAL_DEVELOPMENT: ${ALLOW_UNSAFE_RUNTIME_ROLE_FOR_LOCAL_DEVELOPMENT:-false}
@@ -37,6 +40,7 @@ x-runtime-environment: &runtime-environment
 
 x-api-environment: &api-environment
     <<: *runtime-environment
+    REDIS_URL: ${API_REDIS_URL:-redis://redis:6379/0}
     DATABASE_URL: ${API_DATABASE_URL:?Set API_DATABASE_URL to the non-owner sentinelx_api role URL}
     PRODUCER_CREDENTIAL_AUTHENTICATION_ENABLED: "true"
     PRODUCER_CREDENTIAL_PEPPER: ${PRODUCER_CREDENTIAL_PEPPER:-}
@@ -45,11 +49,13 @@ x-api-environment: &api-environment
     WORKOS_CLIENT_ID: ${WORKOS_CLIENT_ID:-}
     WORKOS_REDIRECT_URI: ${WORKOS_REDIRECT_URI:-}
     WORKOS_COOKIE_PASSWORD: ${WORKOS_COOKIE_PASSWORD:-}
+    WORKOS_PREVIOUS_COOKIE_PASSWORD: ${WORKOS_PREVIOUS_COOKIE_PASSWORD:-}
     OPERATOR_AUTH_ISSUER: ${OPERATOR_AUTH_ISSUER:-}
     OPERATOR_AUTH_JWKS_URL: ${OPERATOR_AUTH_JWKS_URL:-}
     OPERATOR_AUTH_AUDIENCE: ${OPERATOR_AUTH_AUDIENCE:-}
     OPERATOR_AUTH_ALLOWED_ALGORITHMS: ${OPERATOR_AUTH_ALLOWED_ALGORITHMS:-RS256}
     PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+    OPERATOR_FRONTEND_URL: ${OPERATOR_FRONTEND_URL:-}
     OPERATOR_SESSION_IDLE_TTL_SECONDS: ${OPERATOR_SESSION_IDLE_TTL_SECONDS:-1800}
     OPERATOR_SESSION_ABSOLUTE_TTL_SECONDS: ${OPERATOR_SESSION_ABSOLUTE_TTL_SECONDS:-28800}
 
@@ -87,6 +93,8 @@ services:
     build: .
     command: ["alembic", "upgrade", "head"]
     environment:
+      APP_ENV: ${APP_ENV:?Set APP_ENV explicitly}
+      PRODUCER_CREDENTIAL_AUTHENTICATION_ENABLED: "false"
       MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL to the migration-owner role URL}
     depends_on:
       postgres:
@@ -116,7 +124,9 @@ services:
   outbox-publisher:
     build: .
     command: ["python", "-m", "src.workers.outbox_publisher"]
-    environment: *runtime-environment
+    environment:
+      <<: *runtime-environment
+      REDIS_URL: ${PUBLISHER_REDIS_URL:-redis://redis:6379/0}
     stop_grace_period: 20s
     depends_on:
       migrate:
@@ -130,7 +140,9 @@ services:
   event-consumer:
     build: .
     command: ["python", "-m", "src.workers.event_consumer"]
-    environment: *runtime-environment
+    environment:
+      <<: *runtime-environment
+      REDIS_URL: ${CONSUMER_REDIS_URL:-redis://redis:6379/0}
     stop_grace_period: 20s
     depends_on:
       migrate:

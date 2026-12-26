@@ -226,6 +226,7 @@ def test_integrity_table_ownership_requires_migrator_for_each_history_table():
         call for call in db.calls if "function_names" in call[0]
     )
     assert "pg_trigger" in trigger_query and "tgrelid" in trigger_query
+    assert "t.tgenabled IN ('O', 'A')" in trigger_query
     assert trigger_parameters["function_names"] == [
         function_name for function_name, _ in MIGRATOR_OWNED_INTEGRITY_TRIGGER_FUNCTIONS
     ]
@@ -235,7 +236,8 @@ def test_integrity_table_ownership_requires_migrator_for_each_history_table():
     "problem",
     [
         "runtime-owner", "missing", "wrong-kind", "missing-role", "app-sequence-owner",
-        "app-function-owner", "missing-trigger-function", "function-attached-to-wrong-relation",
+        "app-function-owner", "admin-function-owner", "missing-trigger-function",
+        "function-attached-to-wrong-relation", "disabled-trigger", "replica-only-trigger",
     ],
 )
 def test_integrity_ownership_fails_closed(problem):
@@ -268,9 +270,11 @@ def test_integrity_ownership_fails_closed(problem):
         sequences[0]["owner"] = "sentinelx_api"
     elif problem == "app-function-owner":
         trigger_functions[0]["owner"] = "sentinelx_policy_admin"
+    elif problem == "admin-function-owner":
+        trigger_functions[0]["owner"] = "sentinelx_admin"
     elif problem == "missing-trigger-function":
         trigger_functions[0].update(owner=None, trigger_name=None, attached_to_expected_relation=False)
-    elif problem == "function-attached-to-wrong-relation":
+    elif problem in {"function-attached-to-wrong-relation", "disabled-trigger", "replica-only-trigger"}:
         trigger_functions[0].update(
             trigger_name=None,
             attached_to_expected_relation=False,

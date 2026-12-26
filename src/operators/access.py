@@ -29,6 +29,7 @@ RUNTIME_PROTECTED_TABLES = (
 # intentionally excluded. Their owners must remain the dedicated migrator role so
 # the runtime cannot alter, disable, or replace the integrity triggers.
 MIGRATOR_OWNED_INTEGRITY_TABLES = (
+    "voice_events",
     "policy_versions",  # active/retired definitions protected; drafts are mutable
     "evaluation_runs",
     "structured_facts",
@@ -54,6 +55,7 @@ MIGRATOR_OWNED_INTEGRITY_TABLES = (
 # Serial sequences backing the trigger-protected tables above. UUID/text-keyed
 # protected tables have no sequences and are intentionally absent here.
 MIGRATOR_OWNED_INTEGRITY_SEQUENCES = (
+    "voice_events_id_seq",
     "evaluation_runs_id_seq",
     "structured_facts_id_seq",
     "finding_case_events_id_seq",
@@ -71,6 +73,7 @@ MIGRATOR_OWNED_INTEGRITY_SEQUENCES = (
 # audit, or cross-row invariants are protected. Each pair is an expected
 # function-to-relation attachment; unrelated public functions are not included.
 MIGRATOR_OWNED_INTEGRITY_TRIGGER_FUNCTIONS = (
+    ("sentinelx_reject_voice_event_mutation", "voice_events"),
     ("sentinelx_guard_policy_version_update", "policy_versions"),
     ("sentinelx_reject_evaluation_run_mutation", "evaluation_runs"),
     ("sentinelx_reject_structured_fact_mutation", "structured_facts"),
@@ -256,7 +259,11 @@ def require_migrator_owned_integrity_tables(
             "LEFT JOIN pg_proc p ON p.pronamespace = to_regnamespace(:schema) "
             "AND p.proname = expected.function_name AND p.pronargs = 0 AND p.prokind = 'f' "
             "LEFT JOIN pg_class c ON c.oid = to_regclass(format('%I.%I', CAST(:schema AS text), expected.relation_name)) "
-            "LEFT JOIN pg_trigger t ON t.tgfoid = p.oid AND t.tgrelid = c.oid AND NOT t.tgisinternal"
+            "LEFT JOIN pg_trigger t ON t.tgfoid = p.oid AND t.tgrelid = c.oid AND NOT t.tgisinternal "
+            "AND t.tgenabled IN ('O', 'A') "
+            # tgtype 27 = ROW | BEFORE | UPDATE | DELETE, without WHEN or UPDATE OF filters.
+            "AND (expected.function_name <> 'sentinelx_reject_voice_event_mutation' OR "
+            "(t.tgtype = 27 AND t.tgqual IS NULL AND t.tgattr::text = ''))"
         ),
         {
             "function_names": [pair[0] for pair in trigger_functions],
@@ -272,7 +279,7 @@ def require_migrator_owned_integrity_tables(
             raise UnsafeIntegrityObjectOwnership(
                 "protected trigger function "
                 f"{trigger_function['function_name']} on {trigger_function['relation_name']} "
-                f"must be attached and owned by {expected_owner}"
+                f"must be enabled, attached and owned by {expected_owner}"
             )
 
 

@@ -1,20 +1,21 @@
 -- Run as a trusted database administrator after the complete Alembic upgrade.
 -- Connect directly to the same target database and supply its exact name.
--- Example: psql "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
+-- Example: psql --single-transaction "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
 --   -v ON_ERROR_STOP=1 -f scripts/postgres-grant-runtime.sql
 
 \set ON_ERROR_STOP on
+-- Require psql --single-transaction (or an explicit caller transaction).
+SAVEPOINT sentinelx_acl_atomic;
+RELEASE SAVEPOINT sentinelx_acl_atomic;
 \if :{?database_name}
 \else
-  \echo 'ERROR: supply the target database with -v database_name=<database>'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'supply the target database with -v database_name=<database>'; END $guard$;
 \endif
 
 SELECT current_database() = :'database_name' AS sentinelx_target_database_matches \gset
 \if :sentinelx_target_database_matches
 \else
-  \echo 'ERROR: connected database does not match database_name; no grants changed'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'connected database does not match database_name'; END $guard$;
 \endif
 
 \ir postgres-assert-no-application-role-memberships.sql
@@ -53,17 +54,13 @@ BEGIN
 END $$;
 
 GRANT SELECT ON TABLE
-  public.voice_events, public.conversations, public.policy_identities,
+  public.voice_events, public.conversations,
   public.policy_versions, public.outbox_records, public.processing_receipts,
   public.evaluation_runs, public.structured_facts, public.producer_credentials,
   public.conversation_evaluation_replays, public.conversation_evaluation_replay_facts,
   public.consumer_dead_letters, public.finding_cases, public.finding_occurrences,
   public.finding_case_events, public.finding_generation_jobs, public.risk_model_versions,
-  public.risk_model_approval_events, public.risk_score_snapshots, public.risk_generation_jobs,
-  public.operator_identities, public.tenant_operator_memberships,
-  public.tenant_operator_role_grants, public.operator_access_events,
-  public.incident_service_identities, public.tenant_incident_service_grants,
-  public.incidents, public.incident_case_links, public.incident_events
+  public.risk_model_approval_events, public.risk_score_snapshots, public.risk_generation_jobs
 TO sentinelx_runtime;
 -- Existing installations may have received the former API session grants.
 -- Workers have no operator-session responsibility, so remove all direct access.
@@ -88,25 +85,26 @@ REVOKE DELETE ON TABLE public.finding_cases FROM sentinelx_runtime;
 -- Workers use this role; API-specific operations and browser sessions use
 -- sentinelx_api. Writes below cover the workers' actual processing paths.
 GRANT INSERT ON TABLE
-  public.voice_events, public.evaluation_runs, public.structured_facts,
+  public.evaluation_runs,
   public.conversation_evaluation_replays, public.conversation_evaluation_replay_facts,
   public.finding_occurrences, public.finding_case_events,
-  public.risk_score_snapshots,
-  public.incident_events
+  public.risk_score_snapshots
 TO sentinelx_runtime;
 GRANT INSERT, UPDATE ON TABLE
-  public.conversations, public.outbox_records, public.processing_receipts,
-  public.consumer_dead_letters, public.finding_cases, public.finding_generation_jobs,
-  public.risk_generation_jobs, public.incidents, public.incident_case_links
+  public.processing_receipts, public.consumer_dead_letters, public.finding_cases,
+  public.finding_generation_jobs, public.risk_generation_jobs
 TO sentinelx_runtime;
+GRANT UPDATE ON TABLE public.outbox_records TO sentinelx_runtime;
+-- Replay locks a conversation with SELECT FOR UPDATE. PostgreSQL requires
+-- UPDATE on at least one column, even though replay does not mutate the row.
+GRANT UPDATE (updated_at) ON TABLE public.conversations TO sentinelx_runtime;
 -- Only runtime-inserted serial IDs get USAGE. No sequence SELECT privilege is
 -- granted (which would expose sequence last_value).
 GRANT USAGE ON SEQUENCE
-  public.voice_events_id_seq, public.outbox_records_id_seq, public.processing_receipts_id_seq,
-  public.evaluation_runs_id_seq, public.structured_facts_id_seq,
+  public.processing_receipts_id_seq, public.evaluation_runs_id_seq,
   public.consumer_dead_letters_id_seq, public.finding_cases_id_seq,
   public.finding_case_events_id_seq, public.finding_generation_jobs_id_seq,
-  public.risk_score_snapshots_id_seq,
-  public.risk_generation_jobs_id_seq, public.incidents_id_seq,
-  public.incident_case_links_id_seq, public.incident_events_id_seq
+  public.risk_score_snapshots_id_seq, public.risk_generation_jobs_id_seq
 TO sentinelx_runtime;
+
+\ir postgres-assert-application-acls.sql

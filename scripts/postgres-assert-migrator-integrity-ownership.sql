@@ -12,7 +12,7 @@ DECLARE
     relation_oid oid;
 BEGIN
     FOREACH object_name IN ARRAY ARRAY[
-        'policy_versions', 'evaluation_runs', 'structured_facts', 'producer_credentials',
+        'voice_events', 'policy_versions', 'evaluation_runs', 'structured_facts', 'producer_credentials',
         'conversation_evaluation_replays', 'conversation_evaluation_replay_facts',
         'finding_occurrences', 'finding_case_events', 'risk_model_versions',
         'risk_model_approval_events', 'risk_score_snapshots', 'operator_identities',
@@ -32,7 +32,7 @@ BEGIN
     END LOOP;
 
     FOREACH object_name IN ARRAY ARRAY[
-        'evaluation_runs_id_seq', 'structured_facts_id_seq', 'finding_case_events_id_seq',
+        'voice_events_id_seq', 'evaluation_runs_id_seq', 'structured_facts_id_seq', 'finding_case_events_id_seq',
         'risk_model_approval_events_id_seq', 'risk_score_snapshots_id_seq',
         'tenant_operator_role_grants_id_seq', 'operator_access_events_id_seq',
         'tenant_incident_service_grants_id_seq', 'incidents_id_seq',
@@ -52,6 +52,7 @@ BEGIN
     FOR expected IN
         SELECT * FROM (VALUES
             ('sentinelx_guard_policy_version_update', 'policy_versions'),
+            ('sentinelx_reject_voice_event_mutation', 'voice_events'),
             ('sentinelx_reject_evaluation_run_mutation', 'evaluation_runs'),
             ('sentinelx_reject_structured_fact_mutation', 'structured_facts'),
             ('sentinelx_protect_producer_credential', 'producer_credentials'),
@@ -94,8 +95,12 @@ BEGIN
         IF object_owner <> 'sentinelx_migrator' OR NOT EXISTS (
             SELECT 1 FROM pg_trigger
             WHERE tgfoid = function_oid AND tgrelid = relation_oid AND NOT tgisinternal
+              AND tgenabled IN ('O', 'A')
+              -- Unconditional BEFORE UPDATE OR DELETE FOR EACH ROW.
+              AND (expected.function_name <> 'sentinelx_reject_voice_event_mutation'
+                   OR (tgtype = 27 AND tgqual IS NULL AND tgattr::text = ''))
         ) THEN
-            RAISE EXCEPTION 'protected trigger function % on % must be attached and owned by sentinelx_migrator',
+            RAISE EXCEPTION 'protected trigger function % on % must be enabled, attached and owned by sentinelx_migrator',
                 expected.function_name, expected.relation_name;
         END IF;
     END LOOP;

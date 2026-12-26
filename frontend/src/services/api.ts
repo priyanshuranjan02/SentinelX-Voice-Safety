@@ -1,12 +1,12 @@
-import { fetchOperatorSession as requestOperatorSession, fetchSystemHealth as requestSystemHealth, logoutOperator as requestLogoutOperator } from './api-client.js'
+import { fetchOperatorSession as requestOperatorSession, fetchSystemHealth as requestSystemHealth, isDemoModeEnabled, logoutOperator as requestLogoutOperator } from './api-client.js'
+import type { OperatorSession } from './api-client.js'
+export type { OperatorSession } from './api-client.js'
 
 export const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '')
-export const demoMode = import.meta.env.VITE_DEMO_MODE !== 'false'
+export const demoMode = isDemoModeEnabled(import.meta.env.VITE_DEMO_MODE)
 export async function fetchSystemHealth() {
   return requestSystemHealth(apiBaseUrl)
 }
-
-export type OperatorSession = { authenticated: true; subject: string; issuer: string; csrf_token: string; expires_at: string } | { authenticated: false; configured: boolean }
 
 export async function fetchOperatorSession(): Promise<OperatorSession> {
   return requestOperatorSession(apiBaseUrl)

@@ -1,20 +1,21 @@
 -- Run as a trusted database administrator after Alembic migrations.
 -- Connect directly to the intended database and supply the matching name.
--- Example: psql "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
+-- Example: psql --single-transaction "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
 --   -v ON_ERROR_STOP=1 -f scripts/postgres-grant-provisioning.sql
 
 \set ON_ERROR_STOP on
+-- Require psql --single-transaction (or an explicit caller transaction).
+SAVEPOINT sentinelx_acl_atomic;
+RELEASE SAVEPOINT sentinelx_acl_atomic;
 \if :{?database_name}
 \else
-  \echo 'ERROR: supply the target database with -v database_name=<database>'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'supply the target database with -v database_name=<database>'; END $guard$;
 \endif
 
 SELECT current_database() = :'database_name' AS sentinelx_target_database_matches \gset
 \if :sentinelx_target_database_matches
 \else
-  \echo 'ERROR: connected database does not match database_name; no grants changed'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'connected database does not match database_name'; END $guard$;
 \endif
 
 \ir postgres-assert-no-application-role-memberships.sql
@@ -33,3 +34,5 @@ GRANT USAGE ON SEQUENCE
   public.tenant_operator_role_grants_id_seq,
   public.operator_access_events_id_seq
 TO sentinelx_provisioner;
+
+\ir postgres-assert-application-acls.sql

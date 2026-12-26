@@ -1,5 +1,9 @@
 const HEALTH_TIMEOUT_MS = 5000
 
+export function isDemoModeEnabled(value) {
+  return value === 'true'
+}
+
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }

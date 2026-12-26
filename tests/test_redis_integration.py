@@ -1,5 +1,6 @@
 """Opt-in live Redis Streams test; set TEST_REDIS_URL to a disposable Redis instance."""
 
+import json
 import os
 import uuid
 from urllib.parse import urlsplit
@@ -23,18 +24,31 @@ def test_outbox_reconciliation_is_idempotent_and_repairs_missing_stream_entry(mo
     index = f"{stream}:event-index"
     try:
         event_id = f"event-{uuid.uuid4().hex}"
-        first_id = ensure_event_published(client, event_id, {"ok": True})
-        duplicate_id = ensure_event_published(client, event_id, {"ok": True})
+        first_id = ensure_event_published(client, event_id, {"event_id": event_id, "ok": True})
+        duplicate_id = ensure_event_published(client, event_id, {"event_id": event_id, "ok": True})
         entries = client.xrange(stream)
         assert len(entries) == 1
         assert entries[0][0] == first_id == duplicate_id
         assert entries[0][1]["event_id"] == event_id
         client.xdel(stream, first_id)
-        recovered_id = ensure_event_published(client, event_id, {"ok": True})
+        recovered_id = ensure_event_published(client, event_id, {"event_id": event_id, "ok": True})
         recovered = client.xrange(stream)
         assert recovered_id != first_id
         assert len(recovered) == 1
         assert recovered[0][1]["event_id"] == event_id
+        # A matching ID with different payload is not proof of delivery.
+        repaired = ensure_event_published(client, event_id, {"event_id": event_id, "ok": False})
+        assert repaired != recovered_id
+        assert json.loads(client.xrange(stream, repaired, repaired)[0][1]["payload"]) == {
+            "event_id": event_id, "ok": False,
+        }
+        # Two concurrent scanners observed the same skipped ID.
+        replacement = ensure_event_published(client, event_id, {"event_id": event_id, "ok": False}, skipped_id=repaired)
+        assert replacement != repaired
+        assert ensure_event_published(client, event_id, {"event_id": event_id, "ok": False}, skipped_id=repaired) == replacement
+        assert client.xlen(stream) == 3
+        client.hset(index, event_id, "9" * 5000 + "-0")
+        assert ensure_event_published(client, event_id, {"event_id": event_id}) != replacement
     finally:
         client.delete(stream, index)
         client.close()

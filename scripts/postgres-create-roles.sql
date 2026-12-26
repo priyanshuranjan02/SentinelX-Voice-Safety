@@ -1,24 +1,30 @@
 -- Bootstrap roles for one explicitly selected database. Run with psql connected
 -- directly to that database; the identifier is supplied as a psql variable,
 -- not interpolated by a shell.
--- Example: psql "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
+-- Example: psql --single-transaction "$POSTGRES_ADMIN_DATABASE_URL" -v database_name=sentinelx_test \
 --   -v ON_ERROR_STOP=1 -f scripts/postgres-create-roles.sql
 -- A missing target fails at connection time. The guard below rejects a URL/name
 -- mismatch before making any role or grant changes.
 
 \set ON_ERROR_STOP on
+SAVEPOINT sentinelx_acl_atomic;
+RELEASE SAVEPOINT sentinelx_acl_atomic;
 \if :{?database_name}
 \else
-  \echo 'ERROR: supply the target database with -v database_name=<database>'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'supply the target database with -v database_name=<database>'; END $guard$;
 \endif
 
 SELECT current_database() = :'database_name' AS sentinelx_target_database_matches \gset
 \if :sentinelx_target_database_matches
 \else
-  \echo 'ERROR: connected database does not match database_name; no roles or grants changed'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'connected database does not match database_name'; END $guard$;
 \endif
+
+-- Validate scope, creator defaults, and existing ownership before bootstrap
+-- changes. Legacy installations must use the explicit reviewed transition first.
+\ir postgres-assert-supported-acl-scope.sql
+\ir postgres-assert-supported-creator-acls.sql
+\ir postgres-assert-supported-ownership.sql
 
 -- Run all read-only guards before this bootstrap performs any role or ACL changes.
 \ir postgres-assert-no-application-role-memberships.sql
@@ -104,10 +110,8 @@ GRANT USAGE ON SCHEMA public TO
 -- psql's hidden \password prompt or the approved secret-management workflow.
 -- Do not pass passwords on the command line or place them in this file.
 
--- New application objects receive no implicit table or sequence ACLs for API or
--- workers. Reset only these two application roles, both globally and for public;
--- other roles' default ACLs are left untouched. Future grants stay explicit in
--- the post-migration scripts.
+-- Future grants stay explicit for all six application roles. Other creators'
+-- default ACLs are left untouched.
 ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator
   REVOKE ALL PRIVILEGES ON TABLES FROM sentinelx_api, sentinelx_runtime,
   sentinelx_provisioner, sentinelx_credential_issuer, sentinelx_policy_admin,
@@ -132,3 +136,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator IN SCHEMA public
   REVOKE EXECUTE ON FUNCTIONS FROM sentinelx_api, sentinelx_runtime,
   sentinelx_provisioner, sentinelx_credential_issuer, sentinelx_policy_admin,
   sentinelx_risk_admin, PUBLIC;
+
+-- Types and schemas have separate default ACLs. Schemas cannot use IN SCHEMA.
+ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator REVOKE ALL PRIVILEGES ON TYPES FROM sentinelx_api, sentinelx_runtime, sentinelx_provisioner, sentinelx_credential_issuer, sentinelx_policy_admin, sentinelx_risk_admin, PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator IN SCHEMA public REVOKE ALL PRIVILEGES ON TYPES FROM sentinelx_api, sentinelx_runtime, sentinelx_provisioner, sentinelx_credential_issuer, sentinelx_policy_admin, sentinelx_risk_admin, PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator REVOKE ALL PRIVILEGES ON SCHEMAS FROM sentinelx_api, sentinelx_runtime, sentinelx_provisioner, sentinelx_credential_issuer, sentinelx_policy_admin, sentinelx_risk_admin, PUBLIC;

@@ -13,4 +13,4 @@ COPY alembic.ini ./alembic.ini
 COPY migrations ./migrations
 RUN useradd --create-home --uid 10001 appuser
 USER appuser
-CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "src.main:app", "--no-access-log", "--host", "0.0.0.0", "--port", "8000"]

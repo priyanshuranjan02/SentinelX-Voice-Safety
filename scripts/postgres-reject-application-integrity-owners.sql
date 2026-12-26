@@ -13,14 +13,14 @@ DECLARE
     ];
 BEGIN
     FOREACH object_name IN ARRAY ARRAY[
-        'policy_versions', 'evaluation_runs', 'structured_facts', 'producer_credentials',
+        'voice_events', 'policy_versions', 'evaluation_runs', 'structured_facts', 'producer_credentials',
         'conversation_evaluation_replays', 'conversation_evaluation_replay_facts',
         'finding_occurrences', 'finding_case_events', 'risk_model_versions',
         'risk_model_approval_events', 'risk_score_snapshots', 'operator_identities',
         'tenant_operator_memberships', 'tenant_operator_role_grants', 'operator_access_events',
         'incident_service_identities', 'tenant_incident_service_grants', 'incidents',
         'incident_case_links', 'incident_events',
-        'evaluation_runs_id_seq', 'structured_facts_id_seq', 'finding_case_events_id_seq',
+        'voice_events_id_seq', 'evaluation_runs_id_seq', 'structured_facts_id_seq', 'finding_case_events_id_seq',
         'risk_model_approval_events_id_seq', 'risk_score_snapshots_id_seq',
         'tenant_operator_role_grants_id_seq', 'operator_access_events_id_seq',
         'tenant_incident_service_grants_id_seq', 'incidents_id_seq',
@@ -37,6 +37,7 @@ BEGIN
 
     FOREACH object_name IN ARRAY ARRAY[
         'sentinelx_guard_policy_version_update',
+        'sentinelx_reject_voice_event_mutation',
         'sentinelx_reject_evaluation_run_mutation',
         'sentinelx_reject_structured_fact_mutation',
         'sentinelx_protect_producer_credential',
@@ -46,10 +47,10 @@ BEGIN
         'guard_operator_identities', 'guard_operator_identities_no_delete',
         'guard_tenant_operator_memberships', 'guard_tenant_operator_memberships_no_delete',
         'guard_tenant_operator_role_grants', 'guard_tenant_operator_role_grants_update',
-        'guard_operator_access_events', 'guard_operator_access_events_no_delete',
+        'guard_operator_access_events',
         'guard_operator_access_events_no_update',
         'guard_incident_service_identities', 'guard_incident_service_identities_no_delete',
-        'guard_tenant_incident_service_grants', 'guard_tenant_incident_service_grants_no_delete',
+        'guard_tenant_incident_service_grants',
         'guard_tenant_incident_service_grants_update',
         'guard_incidents_update', 'guard_incidents_no_delete',
         'guard_incident_case_links_update', 'guard_incident_case_links_no_delete',

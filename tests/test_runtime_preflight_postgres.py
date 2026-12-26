@@ -121,16 +121,19 @@ def test_live_preflight_rejects_runtime_ownership_in_unique_temporary_schema(
 
 
 @pytest.mark.parametrize(
-    ("function_owner", "attached_to_expected", "accepted"),
+    ("function_owner", "attached_to_expected", "trigger_mode", "accepted"),
     [
-        ("sentinelx_runtime", True, False),
-        ("sentinelx_migrator", False, False),
-        ("sentinelx_migrator", True, True),
+        ("sentinelx_runtime", True, "ENABLE", False),
+        ("sentinelx_migrator", False, "ENABLE", False),
+        ("sentinelx_migrator", True, "DISABLE", False),
+        ("sentinelx_migrator", True, "ENABLE REPLICA", False),
+        ("sentinelx_migrator", True, "ENABLE", True),
+        ("sentinelx_migrator", True, "ENABLE ALWAYS", True),
     ],
-    ids=("application-owned", "misattached", "correct"),
+    ids=("application-owned", "misattached", "disabled", "replica-only", "enabled", "always"),
 )
 def test_live_preflight_checks_protected_trigger_function_owner_and_attachment(
-    live_preflight_connections, function_owner, attached_to_expected, accepted
+    live_preflight_connections, function_owner, attached_to_expected, trigger_mode, accepted
 ):
     """Exercise real catalogs using only objects in a disposable unique schema."""
     admin_engine, _runtime_engine = live_preflight_connections
@@ -170,6 +173,15 @@ def test_live_preflight_checks_protected_trigger_function_owner_and_attachment(
                 f"{quoted_schema}.{attached_table} FOR EACH ROW "
                 f"EXECUTE FUNCTION {quoted_schema}.guard_probe()"
             ))
+            connection.execute(text(
+                f"ALTER TABLE {quoted_schema}.{attached_table} {trigger_mode} TRIGGER guard_probe_trigger"
+            ))
+            assert connection.scalar(text(
+                "SELECT tgenabled FROM pg_trigger WHERE tgrelid = to_regclass(:relation) "
+                "AND tgname = 'guard_probe_trigger'"
+            ), {"relation": f"{schema}.{attached_table}"}) == {
+                "DISABLE": "D", "ENABLE REPLICA": "R", "ENABLE": "O", "ENABLE ALWAYS": "A",
+            }[trigger_mode]
 
         with admin_engine.connect() as connection:
             def check_ownership():

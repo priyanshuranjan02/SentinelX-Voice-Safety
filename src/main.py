@@ -1,3 +1,5 @@
+import asyncio
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -7,6 +9,7 @@ from src.api.routes.events import router as events_router
 from src.api.routes.facts import router as facts_router
 from src.api.routes.health import router as health_router
 from src.api.routes.incidents import router as incidents_router
+from src.operators.revocations import retry_loop
 from src.operators.workos_auth import router as operator_auth_router
 from src.core.config import settings
 from src.core.redis_client import create_redis_client
@@ -43,8 +46,18 @@ def require_api_producer_authentication() -> None:
 
 def require_production_operator_authentication() -> None:
     """Do not let the production API serve protected routes without login."""
-    if settings.app_env.strip().lower() in {"production", "prod"} and not settings.operator_auth_enabled:
-        raise RuntimeError("OPERATOR_AUTH_ENABLED=true is required for the production API")
+    env = settings.app_env.strip().lower()
+    if env in {"production", "prod"}:
+        if not settings.operator_auth_enabled:
+            raise RuntimeError("OPERATOR_AUTH_ENABLED=true is required for the production API")
+        raise RuntimeError("Production API blocked pending verified MFA assurance")
+    if env == "staging":
+        public = urlsplit(settings.public_base_url or "")
+        if (public.scheme != "https" or not public.hostname or public.username is not None
+                or public.path not in {"", "/"} or public.query or public.fragment or public.port == 0):
+            raise RuntimeError("Staging API requires an HTTPS PUBLIC_BASE_URL origin")
+    elif env not in {"development", "dev"}:
+        raise RuntimeError("Unrecognized APP_ENV")
 
 
 @asynccontextmanager
@@ -55,10 +68,15 @@ async def lifespan(app: FastAPI):
     preflight_runtime_database(expected_role="sentinelx_api")
     redis_client = create_redis_client()
     app.state.redis_client = redis_client
+    stop = asyncio.Event()
+    retry = asyncio.create_task(retry_loop(stop)) if settings.operator_auth_enabled else None
     try:
         yield
     finally:
         try:
+            stop.set()
+            if retry is not None:
+                await retry
             redis_client.close()
         finally:
             engine.dispose()

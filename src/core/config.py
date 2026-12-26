@@ -1,9 +1,12 @@
 import ipaddress
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+OPERATOR_JWT_ALGORITHMS = frozenset({"RS256", "RS384", "RS512", "ES256", "ES384"})
 
 
 def _canonical_origin_hostname(hostname: str, netloc: str) -> str:
@@ -41,11 +44,11 @@ def _canonical_origin_hostname(hostname: str, netloc: str) -> str:
 
 class Settings(BaseSettings):
     app_name: str = "SentinelX"
-    app_env: str = "development"
+    app_env: str
     log_level: str = "INFO"
     database_url: str = "postgresql+psycopg://sentinelx_runtime@localhost:5432/sentinelx"
     migration_database_url: SecretStr | None = None
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: SecretStr | None = Field(default=None, exclude=True, repr=False)
     redis_stream_key: str = "sentinelx:voice-events"
     redis_socket_timeout: float = 2.0
     outbox_lease_seconds: int = 60
@@ -90,17 +93,27 @@ class Settings(BaseSettings):
     workos_client_id: str | None = None
     workos_redirect_uri: str | None = None
     workos_cookie_password: SecretStr | None = None
+    workos_previous_cookie_password: SecretStr | None = None
     operator_auth_issuer: str | None = None
     operator_auth_jwks_url: str | None = None
     operator_auth_audience: str | None = None
     operator_auth_allowed_algorithms: str = "RS256"
     public_base_url: str | None = None
+    operator_frontend_url: str | None = None
     allowed_origins: str = ""
     operator_session_idle_ttl_seconds: int = Field(default=1800, gt=0)
     operator_session_absolute_ttl_seconds: int = Field(default=28800, gt=0)
     operator_auth_enabled: bool = False
     require_safe_runtime_role: bool = True
     allow_unsafe_runtime_role_for_local_development: bool = False
+
+    @field_validator("app_env")
+    @classmethod
+    def validate_environment(cls, value: str) -> str:
+        env = value.strip().lower()
+        if env not in {"development", "dev", "staging", "production", "prod"}:
+            raise ValueError("APP_ENV must explicitly identify development, staging or production")
+        return env
 
     @field_validator("consumer_name", mode="before")
     @classmethod
@@ -126,8 +139,6 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_outbox_timeouts(self):
-        # Claim renewal occurs before Redis I/O; keep a lease longer than the bounded
-        # Redis operation and acknowledgement database operation plus a safety margin.
         minimum = self.redis_socket_timeout + 3.0
         if self.outbox_lease_seconds <= minimum:
             raise ValueError(
@@ -150,38 +161,67 @@ class Settings(BaseSettings):
                     ("OPERATOR_AUTH_JWKS_URL", self.operator_auth_jwks_url),
                     ("OPERATOR_AUTH_AUDIENCE", self.operator_auth_audience),
                     ("PUBLIC_BASE_URL", self.public_base_url),
-                ) if value is None or (isinstance(value, str) and not value.strip())
+                    ("OPERATOR_FRONTEND_URL", self.operator_frontend_url),
+                ) if value is None or not (
+                    value.get_secret_value() if isinstance(value, SecretStr) else value
+                ).strip()
             ]
             if missing:
                 raise ValueError(
                     "OPERATOR_AUTH_ENABLED requires: " + ", ".join(missing)
                 )
-            if len(self.workos_cookie_password.get_secret_value()) < 32:
+            if any(item.strip() not in OPERATOR_JWT_ALGORITHMS
+                   for item in self.operator_auth_allowed_algorithms.split(",")):
+                raise ValueError("OPERATOR_AUTH_ALLOWED_ALGORITHMS contains an unsupported algorithm")
+            if len(self.workos_cookie_password.get_secret_value().strip()) < 32:
                 raise ValueError("WORKOS_COOKIE_PASSWORD must contain at least 32 characters")
+            previous = self.workos_previous_cookie_password
+            if previous and previous.get_secret_value() and (
+                len(previous.get_secret_value().strip()) < 32 or previous == self.workos_cookie_password
+            ):
+                raise ValueError("Previous session encryption key must be strong and distinct")
             if not self.allowed_origin_list:
                 raise ValueError("OPERATOR_AUTH_ENABLED requires at least one exact ALLOWED_ORIGINS entry")
+
             public = urlsplit(self.public_base_url)
+            frontend = urlsplit(self.operator_frontend_url)
             redirect = urlsplit(self.workos_redirect_uri)
+
             if (
                 public.scheme not in {"http", "https"} or not public.netloc
                 or public.username is not None or public.password is not None
                 or public.path not in {"", "/"} or public.query or public.fragment
             ):
                 raise ValueError("PUBLIC_BASE_URL must be an exact origin")
-            if self.app_env.lower() in {"production", "prod"} and public.scheme != "https":
-                raise ValueError("PUBLIC_BASE_URL must use HTTPS in production")
+
+            if self.app_env not in {"dev", "development"} and public.scheme != "https":
+                raise ValueError("PUBLIC_BASE_URL must use HTTPS in production and staging")
+
+            if (
+                frontend.scheme not in {"http", "https"} or not frontend.netloc
+                or frontend.username is not None or frontend.password is not None
+                or frontend.path not in {"", "/"} or frontend.query or frontend.fragment
+            ):
+                raise ValueError("OPERATOR_FRONTEND_URL must be an exact origin")
+
+            if self.app_env not in {"dev", "development"} and frontend.scheme != "https":
+                raise ValueError("OPERATOR_FRONTEND_URL must use HTTPS in production and staging")
+
             issuer = urlsplit(self.operator_auth_issuer)
             jwks = urlsplit(self.operator_auth_jwks_url)
+
             if (
                 issuer.scheme != "https" or not issuer.netloc or issuer.username or issuer.password
                 or issuer.query or issuer.fragment
             ):
                 raise ValueError("OPERATOR_AUTH_ISSUER must be an exact HTTPS issuer URL")
+
             if (
                 jwks.scheme != "https" or not jwks.netloc or jwks.username or jwks.password
                 or jwks.query or jwks.fragment
             ):
                 raise ValueError("OPERATOR_AUTH_JWKS_URL must be an exact HTTPS URL")
+
             if (
                 redirect.scheme != public.scheme or redirect.netloc != public.netloc
                 or redirect.path != "/api/v1/operator/auth/callback"
@@ -191,10 +231,9 @@ class Settings(BaseSettings):
                     "WORKOS_REDIRECT_URI must exactly match PUBLIC_BASE_URL plus "
                     "/api/v1/operator/auth/callback"
                 )
+
         env = self.app_env.strip().lower()
         if env in {"production", "prod"} and self.operator_auth_enabled:
-            # AuthKit does not guarantee a token claim proving MFA. Do not let
-            # production start until a trusted assurance contract is implemented.
             raise ValueError(
                 "Production operator authentication requires a verified MFA assurance contract"
             )
@@ -205,9 +244,11 @@ class Settings(BaseSettings):
                 "REQUIRE_SAFE_RUNTIME_ROLE may be disabled only in local development "
                 "with ALLOW_UNSAFE_RUNTIME_ROLE_FOR_LOCAL_DEVELOPMENT=true"
             )
+
         origins = [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
         if "*" in origins or any("*" in origin for origin in origins):
             raise ValueError("ALLOWED_ORIGINS must contain exact origins; wildcards are not allowed")
+
         canonical_origins = set()
         for origin in origins:
             try:
@@ -216,6 +257,7 @@ class Settings(BaseSettings):
                 hostname = parsed.hostname
             except ValueError:
                 raise ValueError("ALLOWED_ORIGINS entries must have a valid hostname and port") from None
+
             if hostname is None:
                 raise ValueError("ALLOWED_ORIGINS entries must contain a valid hostname")
             if (
@@ -228,28 +270,41 @@ class Settings(BaseSettings):
                 or parsed.fragment
             ):
                 raise ValueError("ALLOWED_ORIGINS entries must be exact scheme and host origins")
-            if env in {"production", "prod"} and parsed.scheme != "https":
-                raise ValueError("ALLOWED_ORIGINS entries must use HTTPS in production")
+            if env not in {"dev", "development"} and parsed.scheme != "https":
+                raise ValueError("ALLOWED_ORIGINS entries must use HTTPS in production and staging")
+
             authority = parsed.netloc.rsplit("@", 1)[-1]
             if authority.endswith(":"):
                 raise ValueError("ALLOWED_ORIGINS entries must have a valid hostname and port")
+
             canonical_hostname = _canonical_origin_hostname(hostname, parsed.netloc)
             if port is not None and not 1 <= port <= 65535:
                 raise ValueError("ALLOWED_ORIGINS ports must be between 1 and 65535")
+
             scheme = parsed.scheme.lower()
             default_port = 80 if scheme == "http" else 443
             host_authority = f"[{canonical_hostname}]" if ":" in canonical_hostname else canonical_hostname
             port_suffix = f":{port}" if port is not None and port != default_port else ""
             serialized_origin = f"{scheme}://{host_authority}{port_suffix}"
+
             if origin != serialized_origin:
                 raise ValueError("ALLOWED_ORIGINS entries must use canonical origin serialization")
+
             effective_port = port if port is not None else default_port
             canonical_origin = (scheme, canonical_hostname, effective_port)
             if canonical_origin in canonical_origins:
                 raise ValueError("ALLOWED_ORIGINS must not contain duplicate equivalent origins")
             canonical_origins.add(canonical_origin)
-        risk_identity = (self.risk_model_scope, self.risk_model_scope_id, self.risk_model_id, self.risk_model_version)
-        if any(value is not None for value in risk_identity) and not all(value is not None for value in risk_identity):
+
+        risk_identity = (
+            self.risk_model_scope,
+            self.risk_model_scope_id,
+            self.risk_model_id,
+            self.risk_model_version,
+        )
+        if any(value is not None for value in risk_identity) and not all(
+            value is not None for value in risk_identity
+        ):
             raise ValueError("Risk model selection must specify scope, scope ID, model ID, and version together")
         if self.risk_model_scope not in (None, "platform", "tenant"):
             raise ValueError("RISK_MODEL_SCOPE must be platform or tenant")
@@ -257,13 +312,61 @@ class Settings(BaseSettings):
             raise ValueError("Platform risk model scope ID must be 'platform'")
         if self.risk_model_version is not None and self.risk_model_version < 1:
             raise ValueError("RISK_MODEL_VERSION must be positive")
+
+        # Database-only processes do not receive Redis credentials.
+        if self.redis_url is not None:
+            self.redis_connection_url()
         return self
+
+    def redis_connection_url(self) -> str:
+        local = self.app_env in {"dev", "development"}
+        raw = self.redis_url
+        if raw is None:
+            if local:
+                return "redis://localhost:6379/0"
+            raise ValueError("REDIS_URL is required for non-local Redis clients")
+        url = raw.get_secret_value() if isinstance(raw, SecretStr) else raw
+        # redis-py gives query options precedence over TLS and binary response settings.
+        if "?" in url or "#" in url:
+            raise ValueError("REDIS_URL cannot override TLS or binary response options")
+        try:
+            if re.search(r"[\x00-\x20\x7f\\]|%(?![0-9a-fA-F]{2})", url):
+                raise ValueError
+            parsed = urlsplit(url)
+            authority = parsed.netloc.rsplit("@", 1)[-1]
+            if (
+                not url.startswith(("redis://", "rediss://"))
+                or not parsed.hostname
+                or "%" in authority
+                or parsed.netloc.count("@") > 1
+                or parsed.port == 0
+                or not re.fullmatch(r"(?:\[[^\]]+\]|[^:\[\]]+)(?::[0-9]{1,5})?", authority)
+                or not re.fullmatch(r"/?(?:0|[1-9][0-9]{0,8})?", parsed.path)
+            ):
+                raise ValueError
+            _canonical_origin_hostname(parsed.hostname, authority)
+            username = unquote(parsed.username or "", errors="strict")
+            password = unquote(parsed.password or "", errors="strict")
+            if re.search(r"[\x00-\x1f\x7f]", username + password):
+                raise ValueError
+            if not local and (
+                parsed.scheme != "rediss"
+                or not username.strip()
+                or username.lower() == "default"
+                or not password.strip()
+            ):
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                "Invalid REDIS_URL. Outside development use rediss:// with a named ACL user and password"
+            ) from None
+        return url
 
     @property
     def allowed_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
 
 settings = Settings()

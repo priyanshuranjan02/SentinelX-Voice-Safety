@@ -14,6 +14,7 @@ def valid_operator_auth_values():
         operator_auth_jwks_url="https://api.workos.com/user_management/client_test_123/.well-known/jwks.json",
         operator_auth_audience="sentinelx-control-center",
         public_base_url="https://sentinelx.example",
+        operator_frontend_url="https://console.sentinelx.example",
         allowed_origins="https://console.sentinelx.example",
     )
 
@@ -85,6 +86,7 @@ def test_production_api_startup_rejects_disabled_operator_auth(monkeypatch):
 def test_production_accepts_https_allowed_origins():
     settings = Settings(
         app_env="production",
+        redis_url="rediss://test-user:synthetic@cache.example.org/0",
         producer_credential_pepper="ab" * 32,
         allowed_origins="https://console.sentinelx.example",
     )
@@ -207,3 +209,52 @@ def test_operator_auth_rejects_http_jwks_issuer_and_nonpositive_session_ttl():
         Settings(**{**values, "operator_auth_jwks_url": "http://attacker.example/jwks"})
     with pytest.raises(ValueError):
         Settings(**{**values, "operator_session_idle_ttl_seconds": 0})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("workos_api_key", "   "),
+    ("workos_cookie_password", " " * 32),
+    ("operator_auth_allowed_algorithms", ""),
+    ("operator_auth_allowed_algorithms", "RS256,HS256"),
+])
+def test_operator_configuration_fails_before_login(field, value):
+    with pytest.raises(ValueError, match=field.upper()):
+        Settings(**{**valid_operator_auth_values(), field: value})
+
+
+@pytest.mark.parametrize("env", [None, "", " ", "prodution", "stage", "local", "development2"])
+def test_environment_must_be_explicit_and_recognized(monkeypatch, env):
+    monkeypatch.delenv("APP_ENV", raising=False)
+    with pytest.raises(ValueError, match="(?i)app_env"):
+        Settings(_env_file=None, **({} if env is None else {"app_env": env}))
+
+
+@pytest.mark.parametrize("field", ["public_base_url", "operator_frontend_url", "allowed_origins"])
+def test_staging_auth_requires_https(field):
+    values = valid_operator_auth_values()
+    values[field] = values[field].replace("https:", "http:")
+    with pytest.raises(ValueError, match="HTTPS"):
+        Settings(app_env=" STAGING ", **values)
+
+
+def test_staging_api_requires_public_https_even_without_login(monkeypatch):
+    from src.main import require_production_operator_authentication, settings
+
+    monkeypatch.setattr(settings, "app_env", "staging")
+    monkeypatch.setattr(settings, "operator_auth_enabled", False)
+    for origin in (None, "http://api.example"):
+        monkeypatch.setattr(settings, "public_base_url", origin)
+        with pytest.raises(RuntimeError, match="HTTPS"):
+            require_production_operator_authentication()
+    monkeypatch.setattr(settings, "public_base_url", "https://api.example")
+    require_production_operator_authentication()
+    monkeypatch.setattr(settings, "app_env", "PROD")
+    monkeypatch.setattr(settings, "operator_auth_enabled", True)
+    with pytest.raises(RuntimeError, match="MFA"):
+        require_production_operator_authentication()
+
+
+@pytest.mark.parametrize("previous", ["x" * 32, "short"])
+def test_invalid_retiring_key_rejected(previous):
+    with pytest.raises(ValueError, match="distinct"):
+        Settings(**valid_operator_auth_values(), workos_previous_cookie_password=previous)

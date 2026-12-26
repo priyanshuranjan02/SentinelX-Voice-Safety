@@ -46,6 +46,7 @@ export function useOperatorSession() {
 
 export function OperatorRoute({ children }: { children: React.ReactNode }) {
   const { session, loading, error } = useOperatorSession()
+  if (demoMode) return <>{children}</>
   const access = operatorRouteAccess(session, loading)
   if (access === 'loading') return <div className="route-loading" role="status">Checking operator session…</div>
   if (access === 'authorized') return <>{children}</>

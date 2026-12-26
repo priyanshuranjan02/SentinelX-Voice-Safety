@@ -190,6 +190,36 @@ def _sequence_grants(sql: str, grantee: str) -> set[str]:
     }
 
 
+def test_failed_psql_preconditions_raise_sql_exceptions():
+    scripts = ROOT / "scripts"
+    grants = {p.name for p in scripts.glob("postgres-grant-*.sql")}
+    normalizer = "postgres-normalize-application-acls.sql"
+    assertion = "postgres-assert-application-acls.sql"
+    database_guards = grants | {
+        normalizer, "postgres-check-role-security.sql", "postgres-create-roles.sql",
+        "postgres-transition-ownership.sql",
+    }
+    for path in scripts.glob("postgres-*.sql"):
+        sql = path.read_text()
+        assert not re.search(r"(?m)^\s*\\q(?:uit)?\b", sql), path
+        if path.name not in database_guards | {assertion}:
+            continue
+        guards = []
+        if path.name in database_guards:
+            guards.extend([":{?database_name}", ":sentinelx_target_database_matches"])
+            assert "current_database() = :'database_name' AS sentinelx_target_database_matches \\gset" in sql
+        if path.name in {normalizer, assertion}:
+            guards.append(":{?application_role}")
+        pos = sql.index(r"\set ON_ERROR_STOP on")
+        if path.name in grants | {normalizer, "postgres-create-roles.sql"}:
+            pos = sql.index("SAVEPOINT sentinelx_acl_atomic;", pos)
+            pos = sql.index("RELEASE SAVEPOINT sentinelx_acl_atomic;", pos)
+        for guard in guards:
+            pos = sql.index(f"\\if {guard}\n", pos)
+            failure = sql[pos:].split(r"\endif", 1)[0].split(r"\else", 1)[1].strip()
+            assert re.fullmatch(r"DO \$guard\$ BEGIN RAISE EXCEPTION '[^']+'; END \$guard\$;", failure), path
+
+
 def test_database_name_is_explicit_safely_quoted_and_guarded():
     sql = (ROOT / "scripts/postgres-create-roles.sql").read_text()
     assert "current_database() = :'database_name'" in sql
@@ -336,7 +366,7 @@ def test_runtime_keeps_reads_but_loses_administrative_writes():
         "producer_credentials", "policy_identities", "policy_versions",
         "risk_model_versions", "risk_model_approval_events",
     }
-    assert administrative_tables <= _grants(sql, "SELECT", "sentinelx_runtime")
+    assert administrative_tables - {"policy_identities"} <= _grants(sql, "SELECT", "sentinelx_runtime")
     runtime_dml = set().union(*(
         _grants(sql, privilege, "sentinelx_runtime")
         for privilege in ("INSERT", "INSERT, UPDATE", "UPDATE", "DELETE")
@@ -347,8 +377,7 @@ def test_runtime_keeps_reads_but_loses_administrative_writes():
     assert "REVOKE INSERT, UPDATE ON TABLE public.risk_model_versions FROM sentinelx_runtime;" in sql
     assert "REVOKE INSERT ON TABLE public.risk_model_approval_events FROM sentinelx_runtime;" in sql
     assert "REVOKE DELETE ON TABLE public.finding_cases FROM sentinelx_runtime;" in sql
-    assert "voice_events" in _grants(sql, "INSERT", "sentinelx_runtime")
-    assert "public.risk_model_approval_events_id_seq" not in _sequence_grants(sql, "sentinelx_runtime")
+    assert "risk_model_approval_events_id_seq" not in _sequence_grants(sql, "sentinelx_runtime")
     assert "REVOKE USAGE ON SEQUENCE public.risk_model_approval_events_id_seq FROM sentinelx_runtime" in sql
     acls = _parse_acl_statements(sql)
     assert {acl.grantee for acl in acls if acl.action == "GRANT"} == {"sentinelx_runtime"}
@@ -690,11 +719,7 @@ def test_bootstrap_and_grant_scripts_fail_closed_on_integrity_object_ownership()
         assert f"'{table}'" in app_owner_guard and f"'{table}'" in migrator_guard
     for sequence in MIGRATOR_OWNED_INTEGRITY_SEQUENCES:
         assert f"'{sequence}'" in app_owner_guard and f"'{sequence}'" in migrator_guard
-    stale_function_pairs = {
-        ("guard_operator_access_events_no_delete", "operator_access_events"),
-        ("guard_tenant_incident_service_grants_no_delete", "tenant_incident_service_grants"),
-    }
-    for function, relation in set(MIGRATOR_OWNED_INTEGRITY_TRIGGER_FUNCTIONS) - stale_function_pairs:
+    for function, relation in MIGRATOR_OWNED_INTEGRITY_TRIGGER_FUNCTIONS:
         assert f"'{function}'" in app_owner_guard
         assert f"('{function}', '{relation}')" in migrator_guard
 
@@ -703,6 +728,7 @@ def test_bootstrap_and_grant_scripts_fail_closed_on_integrity_object_ownership()
         assert r"\ir postgres-assert-migrator-integrity-ownership.sql" in sql
     assert "sentinelx_migrator" in migrator_guard
     assert "pg_trigger" in migrator_guard and "tgrelid" in migrator_guard
+    assert "tgenabled IN ('O', 'A')" in migrator_guard
     for role in (
         "sentinelx_api", "sentinelx_runtime", "sentinelx_credential_issuer",
         "sentinelx_policy_admin", "sentinelx_risk_admin", "sentinelx_provisioner",
@@ -721,8 +747,45 @@ def test_preflight_and_verifier_trigger_inventories_match_migrations():
     preflight_pairs = pairs(preflight, "SELECT * FROM (VALUES", ") AS protected(function_name, relation_name)")
     verifier_pairs = pairs(verifier, "WITH protected(function_name, relation_name) AS (", "\n)\nSELECT")
     assert preflight_pairs
+    assert "voice_events" in MIGRATOR_OWNED_INTEGRITY_TABLES
+    assert "voice_events_id_seq" in MIGRATOR_OWNED_INTEGRITY_SEQUENCES
+    assert ("sentinelx_reject_voice_event_mutation", "voice_events") in preflight_pairs
     assert len(preflight_pairs) == len(set(preflight_pairs))
     assert set(preflight_pairs) == set(verifier_pairs)
+    assert set(preflight_pairs) == set(MIGRATOR_OWNED_INTEGRITY_TRIGGER_FUNCTIONS)
+    transition = (ROOT / "scripts/postgres-transition-ownership.sql").read_text()
+    app_guard = (ROOT / "scripts/postgres-reject-application-integrity-owners.sql").read_text()
+    for sql in (transition, app_guard):
+        function_arrays = sql.split("FOREACH object_name IN ARRAY ARRAY[")
+        assert len(function_arrays) >= 3
+        function_names = re.findall(r"'([^']+)'", function_arrays[-1].split("] LOOP", 1)[0])
+        assert set(function_names) == {name for name, _ in preflight_pairs}
+    assert "owner_is_migrator" in verifier
+    assert "enabled_on_expected_relation" in verifier
+    migrations = "\n".join(
+        path.read_text() for path in (ROOT / "migrations/alembic/versions").glob("*.py")
+    )
+    generated_functions = {
+        "guard_operator_identities_no_delete": ("_create_immutable_identity_trigger(", '"guard_operator_identities"'),
+        "guard_tenant_operator_memberships_no_delete": (
+            "_create_immutable_identity_trigger(", '"guard_tenant_operator_memberships"',
+        ),
+        "guard_tenant_operator_role_grants": ("_create_no_delete_trigger(", '"guard_tenant_operator_role_grants"'),
+        "guard_incident_service_identities_no_delete": (
+            "_create_immutable_identity_trigger(", '"guard_incident_service_identities"',
+        ),
+        "guard_tenant_incident_service_grants": (
+            "_create_no_delete_trigger(", '"guard_tenant_incident_service_grants"',
+        ),
+        "guard_incidents_no_delete": ('for table in ("incidents", "incident_case_links")', 'f"guard_{table}_no_delete"'),
+        "guard_incident_case_links_no_delete": (
+            'for table in ("incidents", "incident_case_links")', 'f"guard_{table}_no_delete"',
+        ),
+        "guard_incident_events_append_only": ('_append_only("incident_events")', 'f"guard_{table}_append_only"'),
+    }
+    for name in {name for name, _ in preflight_pairs}:
+        if f"CREATE FUNCTION {name}()" not in migrations:
+            assert name in migrations or all(part in migrations for part in generated_functions[name])
     assert ("guard_operator_access_events", "operator_access_events") in preflight_pairs
     assert ("guard_tenant_incident_service_grants", "tenant_incident_service_grants") in preflight_pairs
     assert ("guard_operator_access_events_no_delete", "operator_access_events") not in preflight_pairs
@@ -969,10 +1032,48 @@ def test_admin_grant_policy_detects_unexpected_fixture_grants(unexpected):
         _assert_admin_script_acl(script + "\n" + unexpected, role, expected)
 
 
+def test_runtime_table_grants_match_worker_and_replay_operations():
+    # Independent of the SQL manifest, so widening both files still fails.
+    sql = (ROOT / "scripts/postgres-grant-runtime.sql").read_text()
+    inserted = {
+        "processing_receipts", "evaluation_runs", "consumer_dead_letters",
+        "conversation_evaluation_replays", "conversation_evaluation_replay_facts",
+        "finding_cases", "finding_occurrences", "finding_case_events",
+        "finding_generation_jobs", "risk_score_snapshots", "risk_generation_jobs",
+    }
+    selected = inserted | {
+        "voice_events", "conversations", "structured_facts", "producer_credentials",
+        "outbox_records", "policy_versions", "risk_model_versions", "risk_model_approval_events",
+    }
+    updated = {
+        "outbox_records", "processing_receipts", "consumer_dead_letters",
+        "finding_cases", "finding_generation_jobs", "risk_generation_jobs",
+    }
+    actual = {
+        (acl.privilege, acl.object_name, acl.columns)
+        for acl in _parse_acl_statements(sql)
+        if acl.action == "GRANT" and acl.object_type == "TABLE"
+    }
+    assert actual == {
+        *(("SELECT", f"public.{table}", ()) for table in selected),
+        *(("INSERT", f"public.{table}", ()) for table in inserted),
+        *(("UPDATE", f"public.{table}", ()) for table in updated),
+        ("UPDATE", "public.conversations", ("updated_at",)),
+    }
+
+
 def test_explicit_runtime_sequences_map_to_integer_primary_keys():
     sql = (ROOT / "scripts/postgres-grant-runtime.sql").read_text()
     sequences = _sequence_grants(sql, "sentinelx_runtime")
-    assert sequences
+    assert sequences == {
+        "processing_receipts_id_seq", "evaluation_runs_id_seq", "consumer_dead_letters_id_seq",
+        "finding_cases_id_seq", "finding_case_events_id_seq", "finding_generation_jobs_id_seq",
+        "risk_score_snapshots_id_seq", "risk_generation_jobs_id_seq",
+    }
+    assert all(
+        acl.privilege == "USAGE" for acl in _parse_acl_statements(sql)
+        if acl.action == "GRANT" and acl.object_type == "SEQUENCE"
+    )
     for sequence in sequences:
         table_name = sequence.removesuffix("_id_seq")
         assert table_name in Base.metadata.tables
@@ -1038,3 +1139,141 @@ def test_compose_keeps_provisioning_and_migration_urls_out_of_api_and_workers():
         assert "DATABASE_URL" in environment
         assert "MIGRATION_DATABASE_URL" not in environment
         assert "OPERATOR_PROVISIONING_DATABASE_URL" not in environment
+
+
+def test_effective_acl_manifest_matches_all_explicit_grants():
+    """Keep postconditions aligned with grants, including column and sequence ACLs."""
+    scripts = {
+        "sentinelx_api": "api",
+        "sentinelx_runtime": "runtime",
+        "sentinelx_credential_issuer": "credential-issuer",
+        "sentinelx_policy_admin": "policy-admin",
+        "sentinelx_risk_admin": "risk-admin",
+        "sentinelx_provisioner": "provisioning",
+    }
+    expected = set()
+    for role, name in scripts.items():
+        sql = (ROOT / f"scripts/postgres-grant-{name}.sql").read_text()
+        for acl in _parse_acl_statements(sql):
+            if acl.action != "GRANT" or acl.grantee != role:
+                continue
+            assert acl.object_type in {"TABLE", "SEQUENCE"}
+            assert acl.object_name.startswith("public.")
+            for column in acl.columns or ("",):
+                expected.add((role, acl.object_type.lower(), acl.object_name[7:], acl.privilege, column))
+        assert "\\ir postgres-assert-application-acls.sql" in sql
+        assert sql.index("postgres-assert-application-acls.sql") > sql.rindex("GRANT ")
+        assert "SAVEPOINT sentinelx_acl_atomic;" in sql
+        assert "RELEASE SAVEPOINT sentinelx_acl_atomic;" in sql
+    manifest = (ROOT / "scripts/postgres-expected-application-acls.sql").read_text()
+    entries = re.findall(r"\('(\w+)', '(\w+)', '(\w+)', '(\w+)', '(\w*)'\)", manifest)
+    assert len(entries) == len(set(entries))
+    assert set(entries) == expected
+
+
+def test_acl_postconditions_cover_effective_privileges_and_scope():
+    assertion = (ROOT / "scripts/postgres-assert-application-acls.sql").read_text()
+    scope = (ROOT / "scripts/postgres-assert-supported-acl-scope.sql").read_text()
+    creator_checks = (ROOT / "scripts/postgres-assert-supported-creator-acls.sql").read_text()
+    normalizer = (ROOT / "scripts/postgres-normalize-application-acls.sql").read_text()
+    verifier = (ROOT / "scripts/postgres-check-role-security.sql").read_text()
+    for function in (
+        "has_table_privilege", "has_column_privilege", "has_sequence_privilege",
+        "has_function_privilege", "has_schema_privilege", "has_database_privilege",
+    ):
+        assert function in assertion
+    assert "WITH GRANT OPTION" in assertion
+    assert "unexpected PUBLIC object privileges" in assertion
+    assert "pg_default_acl" in assertion
+    assert "acldefault(kinds.acl_kind, r.oid)" in assertion
+    assert "('S'::\"char\", 's'::\"char\")" in assertion
+    assert "unsupported public relation" in scope
+    assert "unexpected public schema creator" in creator_checks
+    assert "additional user schemas" in scope
+    assert normalizer.index("postgres-assert-supported-acl-scope.sql") < normalizer.index("REVOKE ALL PRIVILEGES ON ALL TABLES")
+    assert "missing expected ACL target" in assertion
+    assert "sentinelx_allow_legacy_owner_defaults" not in normalizer + creator_checks
+    assert "WHEN c.relkind = 'S' THEN 's'::\"char\"" in verifier
+
+
+def test_bootstrap_runs_scope_only_guard_before_any_mutation():
+    bootstrap = (ROOT / "scripts/postgres-create-roles.sql").read_text()
+    scope = (ROOT / "scripts/postgres-assert-supported-acl-scope.sql").read_text()
+    creator_checks = (ROOT / "scripts/postgres-assert-supported-creator-acls.sql").read_text()
+    ownership = (ROOT / "scripts/postgres-assert-supported-ownership.sql").read_text()
+    assert "relowner" not in scope and "proowner" not in scope
+    assert "pg_default_acl" not in scope and "has_schema_privilege" not in scope
+    assert "ALTER" not in re.sub(r"--[^\n]*", "", scope)
+    scope_position = bootstrap.index("postgres-assert-supported-acl-scope.sql")
+    first_mutation = min(
+        position for marker in ("CREATE ROLE", "REVOKE CREATE", "ALTER DEFAULT PRIVILEGES", "GRANT CONNECT")
+        if (position := bootstrap.find(marker)) >= 0
+    )
+    assert "sentinelx_allow_legacy_owner_defaults" not in bootstrap
+    assert ownership.count("FOREACH object_name IN ARRAY ARRAY[") == 2
+    assert scope_position < first_mutation
+    assert bootstrap.index("postgres-assert-supported-creator-acls.sql") < first_mutation
+    assert bootstrap.index("postgres-assert-supported-ownership.sql") < first_mutation
+    assert "acl.privilege_type = 'EXECUTE'" in creator_checks
+    assert "NOT acl.is_grantable" in creator_checks
+    assert "must be owned by sentinelx_migrator" in ownership
+    assert "ALTER" not in re.sub(r"--[^\n]*", "", ownership)
+    normalizer = (ROOT / "scripts/postgres-normalize-application-acls.sql").read_text()
+    assert normalizer.index("postgres-assert-supported-acl-scope.sql") < normalizer.index(
+        "postgres-assert-supported-ownership.sql"
+    ) < normalizer.index("postgres-assert-supported-creator-acls.sql") < normalizer.index(
+        "REVOKE ALL PRIVILEGES ON ALL TABLES"
+    )
+
+
+def test_creator_type_exception_requires_implicit_source_and_excludes_grant_options():
+    sql = (ROOT / "scripts/postgres-assert-supported-creator-acls.sql").read_text()
+    sql = " ".join(re.sub(r"--[^\n]*", "", sql).split())
+    assert (
+        "LEFT JOIN pg_default_acl global_acl ON global_acl.defaclrole = creator.oid "
+        "AND global_acl.defaclnamespace = 0 AND global_acl.defaclobjtype = kinds.default_kind"
+    ) in sql
+    assert (
+        "COALESCE( global_acl.defaclacl, acldefault(kinds.acl_kind, creator.oid) "
+        ")) AS acl_item, global_acl.oid IS NULL AS is_implicit "
+        "UNION ALL SELECT unnest(d.defaclacl), false"
+    ) in sql
+    # PostgreSQL disallows granting WITH GRANT OPTION to PUBLIC. Check that
+    # even a grantable entry cannot match either branch of the exception.
+    assert (
+        "acl.grantee IN (SELECT oid FROM pg_roles WHERE rolname = ANY(app_roles)) "
+        "OR (acl.grantee = 0 AND NOT ( NOT acl.is_grantable AND ( "
+        "(kinds.default_kind = 'f' AND acl.privilege_type = 'EXECUTE') "
+        "OR (kinds.default_kind = 'T' AND defaults.is_implicit "
+        "AND acl.privilege_type = 'USAGE') ) ))"
+    ) in sql
+    postcondition = (ROOT / "scripts/postgres-assert-application-acls.sql").read_text()
+    assert """('T'::"char", 'T'::"char")""" in postcondition
+    assert "AND (acl.grantee = 0 OR acl.grantee IN (" in postcondition
+    assert "is_implicit" not in postcondition
+
+
+def test_scope_and_creator_supported_object_inventories_match():
+    scope = (ROOT / "scripts/postgres-assert-supported-acl-scope.sql").read_text()
+    creator = (ROOT / "scripts/postgres-assert-supported-creator-acls.sql").read_text()
+
+    inventories = (
+        ("allowed_tables", "supported_relations text[] := ARRAY["),
+        ("allowed_sequences", "supported_sequences text[] := ARRAY["),
+        ("allowed_functions", "supported_routines text[] := ARRAY["),
+    )
+    for index, (scope_name, creator_marker) in enumerate(inventories):
+        scope_match = re.search(
+            rf"{scope_name} text\[\] := ARRAY\[(.*?)\]::text\[\]", scope, re.S
+        )
+        creator_match = re.search(re.escape(creator_marker) + r"(.*?)\];", creator, re.S)
+        assert scope_match is not None and creator_match is not None
+        scope_values = set(re.findall(r"'([^']+)'", scope_match.group(1)))
+        creator_values = set(re.findall(r"'([^']+)'", creator_match.group(1)))
+        assert scope_values == creator_values
+        assert len(scope_values) == len(re.findall(r"'([^']+)'", scope_match.group(1))) > 0
+        assert len(creator_values) == len(re.findall(r"'([^']+)'", creator_match.group(1)))
+        transition = (ROOT / "scripts/postgres-transition-ownership.sql").read_text()
+        blocks = re.findall(r"FOREACH object_name IN ARRAY ARRAY\[(.*?)\] LOOP", transition, re.S)
+        assert len(blocks) == 3
+        assert scope_values == set(re.findall(r"'([^']+)'", blocks[index]))

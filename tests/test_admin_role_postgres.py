@@ -35,7 +35,8 @@ from test_finding_persistence_postgres import _add_evaluation, isolated_database
 POLICY_URL = os.getenv("TEST_POLICY_ADMIN_DATABASE_URL")
 RISK_URL = os.getenv("TEST_RISK_ADMIN_DATABASE_URL")
 RUNTIME_URL = os.getenv("TEST_RUNTIME_DATABASE_URL")
-pytestmark = pytest.mark.skipif(
+API_URL = os.getenv("TEST_API_DATABASE_URL")
+requires_admin_roles = pytest.mark.skipif(
     not all((POLICY_URL, RISK_URL, RUNTIME_URL)),
     reason=(
         "requires TEST_POLICY_ADMIN_DATABASE_URL, TEST_RISK_ADMIN_DATABASE_URL, and "
@@ -64,6 +65,83 @@ def _policy_draft(policy_id: str):
     return policy_templates()[0].model_copy(update={"policy_id": policy_id})
 
 
+def _assert_replay_lock_privileges(db):
+    assert db.execute(text(
+        "SELECT session_user, current_user, current_schema(), "
+        "has_table_privilege(current_user, 'public.conversations', 'SELECT'), "
+        "has_table_privilege(current_user, 'public.conversations', 'UPDATE')"
+    )).one() == ("sentinelx_runtime", "sentinelx_runtime", "public", True, False)
+    writable = db.scalars(text("""
+        SELECT attname FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'public.conversations'::regclass AND attnum > 0 AND NOT attisdropped
+          AND has_column_privilege(current_user, attrelid, attnum, 'UPDATE')
+    """)).all()
+    assert writable == ["updated_at"]
+
+
+@pytest.mark.skipif(not RUNTIME_URL, reason="requires TEST_RUNTIME_DATABASE_URL for sentinelx_test")
+def test_runtime_effective_ingestion_incident_and_replay_privileges():
+    """Check the actual public ACLs without seeding data or applying grants."""
+    engine, sessions = _role_sessions(RUNTIME_URL, "sentinelx_runtime")
+    try:
+        with sessions.begin() as db:
+            db.execute(text("SET TRANSACTION READ ONLY"))
+            _assert_replay_lock_privileges(db)
+            incidents = {"incidents", "incident_case_links", "incident_events"}
+            api_serial_tables = incidents | {"voice_events", "structured_facts", "outbox_records"}
+            denied = {
+                "INSERT": api_serial_tables | {"conversations"},
+                "UPDATE": incidents | {"voice_events", "structured_facts"},
+                "SELECT": incidents | {
+                    "policy_identities", "operator_identities", "tenant_operator_memberships",
+                    "tenant_operator_role_grants", "operator_access_events",
+                    "incident_service_identities", "tenant_incident_service_grants",
+                },
+            }
+            for privilege, tables in denied.items():
+                for table in tables:
+                    privileges = db.execute(text("""
+                        SELECT has_table_privilege(current_user, :relation, :privilege),
+                               has_any_column_privilege(current_user, :relation, :privilege)
+                    """), {"relation": f"public.{table}", "privilege": privilege}).one()
+                    assert privileges == (False, False), (table, privilege)
+            for table in api_serial_tables:
+                assert db.scalar(text("""
+                    SELECT has_sequence_privilege(current_user, :sequence, 'USAGE, SELECT, UPDATE')
+                """), {"sequence": f"public.{table}_id_seq"}) is False, table
+
+            worker_serial_tables = {
+                "processing_receipts", "evaluation_runs", "consumer_dead_letters", "finding_cases",
+                "finding_case_events", "finding_generation_jobs", "risk_score_snapshots", "risk_generation_jobs",
+            }
+            for table in worker_serial_tables:
+                assert db.scalar(text(
+                    "SELECT has_sequence_privilege(current_user, :sequence, 'USAGE')"
+                ), {"sequence": f"public.{table}_id_seq"}) is True, table
+            inserts = worker_serial_tables | {
+                "conversation_evaluation_replays", "conversation_evaluation_replay_facts", "finding_occurrences",
+            }
+            required = {
+                "SELECT": inserts | {
+                    "voice_events", "structured_facts", "producer_credentials", "policy_versions",
+                    "risk_model_versions", "risk_model_approval_events", "outbox_records",
+                },
+                "INSERT": inserts,
+                "UPDATE": {
+                    "outbox_records", "processing_receipts", "consumer_dead_letters",
+                    "finding_cases", "finding_generation_jobs", "risk_generation_jobs",
+                },
+            }
+            for privilege, tables in required.items():
+                for table in tables:
+                    assert db.scalar(text(
+                        "SELECT has_table_privilege(current_user, :relation, :privilege)"
+                    ), {"relation": f"public.{table}", "privilege": privilege}) is True, (table, privilege)
+    finally:
+        engine.dispose()
+
+
+@requires_admin_roles
 def test_policy_admin_can_create_and_activate_but_runtime_cannot_insert():
     policy_engine, policy_sessions = _role_sessions(POLICY_URL, "sentinelx_policy_admin")
     runtime_engine, runtime_sessions = _role_sessions(RUNTIME_URL, "sentinelx_runtime")
@@ -99,6 +177,8 @@ def test_policy_admin_can_create_and_activate_but_runtime_cannot_insert():
         runtime_engine.dispose()
 
 
+@requires_admin_roles
+@pytest.mark.skipif(not API_URL, reason="requires TEST_API_DATABASE_URL for replay fixture ingestion")
 def test_runtime_replay_reads_policy_with_select_only_access():
     """Replay must work with runtime's intended SELECT-only policy access."""
     policy_engine, policy_sessions = _role_sessions(POLICY_URL, "sentinelx_policy_admin")
@@ -107,7 +187,9 @@ def test_runtime_replay_reads_policy_with_select_only_access():
     policy_id = f"stage3-replay-{uuid.uuid4().hex}"
     conversation_id = f"conversation-{uuid.uuid4().hex}"
     event_id = f"event-{uuid.uuid4().hex}"
+    api_engine = None
     try:
+        api_engine, api_sessions = _role_sessions(API_URL, "sentinelx_api")
         with policy_sessions.begin() as db:
             draft = create_policy_draft(
                 db, tenant_id=tenant_id, owner_id="stage3-test-owner",
@@ -120,7 +202,10 @@ def test_runtime_replay_reads_policy_with_select_only_access():
                 approved_at=datetime.now(timezone.utc),
             )
 
-        with runtime_sessions.begin() as db:
+        with api_sessions.begin() as db:
+            assert db.execute(text("SELECT session_user, current_user, current_schema()")).one() == (
+                "sentinelx_api", "sentinelx_api", "public",
+            )
             db.add(Conversation(
                 tenant_id=tenant_id, conversation_id=conversation_id, status="active",
                 first_sequence_no=1, last_sequence_no=1,
@@ -133,6 +218,7 @@ def test_runtime_replay_reads_policy_with_select_only_access():
             ))
 
         with runtime_sessions() as db:
+            _assert_replay_lock_privileges(db)
             privileges = db.execute(text(
                 "SELECT has_table_privilege(current_user, 'public.policy_versions', 'SELECT'), "
                 "has_table_privilege(current_user, 'public.policy_versions', 'UPDATE'), "
@@ -156,10 +242,13 @@ def test_runtime_replay_reads_policy_with_select_only_access():
             assert persisted is not None
             assert persisted.policy_version == active.version
     finally:
+        if api_engine is not None:
+            api_engine.dispose()
         policy_engine.dispose()
         runtime_engine.dispose()
 
 
+@requires_admin_roles
 def test_risk_admin_can_register_and_audit_approval_but_runtime_cannot_write():
     risk_engine, risk_sessions = _role_sessions(RISK_URL, "sentinelx_risk_admin")
     runtime_engine, runtime_sessions = _role_sessions(RUNTIME_URL, "sentinelx_runtime")
@@ -200,6 +289,7 @@ def test_risk_admin_can_register_and_audit_approval_but_runtime_cannot_write():
         runtime_engine.dispose()
 
 
+@requires_admin_roles
 def test_runtime_requeue_and_risk_admin_revocation_serialize_in_isolated_schema(monkeypatch):
     """Exercise the race using admin-only setup and the dedicated operational roles."""
     if not os.getenv("TEST_DATABASE_URL"):

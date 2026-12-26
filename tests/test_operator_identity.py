@@ -1,6 +1,8 @@
 """Tests for the provider-neutral, fail-closed operator identity boundary."""
 
 import pytest
+import threading
+from src.operators import workos_auth
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from src.core.config import settings
@@ -111,3 +113,37 @@ def test_disabled_auth_rejects_even_when_verifier_is_installed(monkeypatch):
     response = _client(verifier).get("/protected", headers={"Authorization": "Bearer token"})
     assert response.status_code == 503
     assert verifier.received_tokens == []
+
+def test_browser_authentication_runs_off_event_loop_thread(monkeypatch):
+    thread_ids = {}
+
+    def fake_browser_principal(request):
+        thread_ids["browser"] = threading.get_ident()
+        return OperatorPrincipal(
+            issuer="https://issuer.example",
+            subject="browser-user",
+        )
+
+    monkeypatch.setattr(
+        workos_auth,
+        "get_browser_principal",
+        fake_browser_principal,
+    )
+
+    app = FastAPI()
+
+    @app.get("/protected")
+    async def protected(principal: OperatorPrincipal = Depends(get_operator_principal)):
+        thread_ids["event_loop"] = threading.get_ident()
+        return {"issuer": principal.issuer, "subject": principal.subject}
+
+    client = TestClient(app)
+    client.cookies.set("sentinelx_session", "opaque-session")
+    response = client.get("/protected")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "issuer": "https://issuer.example",
+        "subject": "browser-user",
+    }
+    assert thread_ids["browser"] != thread_ids["event_loop"]

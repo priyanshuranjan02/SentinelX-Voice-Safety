@@ -1,22 +1,28 @@
 -- Normalize direct and PUBLIC ACLs before a grant script applies its allowlist.
 -- The target role must be selected by the including psql script.
 \set ON_ERROR_STOP on
+SAVEPOINT sentinelx_acl_atomic;
+RELEASE SAVEPOINT sentinelx_acl_atomic;
 \if :{?database_name}
 \else
-  \echo 'ERROR: supply the target database with -v database_name=<database>'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'supply the target database with -v database_name=<database>'; END $guard$;
 \endif
 SELECT current_database() = :'database_name' AS sentinelx_target_database_matches \gset
 \if :sentinelx_target_database_matches
 \else
-  \echo 'ERROR: connected database does not match database_name; no ACLs changed'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'connected database does not match database_name'; END $guard$;
 \endif
 \if :{?application_role}
 \else
-  \echo 'ERROR: application_role must be set by the including grant script'
-  \quit 3
+  DO $guard$ BEGIN RAISE EXCEPTION 'application_role must be set by the including grant script'; END $guard$;
 \endif
+
+\ir postgres-assert-no-application-role-memberships.sql
+\ir postgres-assert-migrator-integrity-ownership.sql
+\ir postgres-assert-no-application-object-owners.sql
+\ir postgres-assert-supported-acl-scope.sql
+\ir postgres-assert-supported-ownership.sql
+\ir postgres-assert-supported-creator-acls.sql
 
 SELECT set_config('sentinelx.acl_target_role', :'application_role', false);
 DO $$
@@ -117,3 +123,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator
   REVOKE EXECUTE ON FUNCTIONS FROM :"application_role", PUBLIC;
 ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator IN SCHEMA public
   REVOKE EXECUTE ON FUNCTIONS FROM :"application_role", PUBLIC;
+
+-- Schema defaults are global only; type defaults may also be schema-specific.
+ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator REVOKE ALL PRIVILEGES ON TYPES FROM :"application_role", PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator IN SCHEMA public REVOKE ALL PRIVILEGES ON TYPES FROM :"application_role", PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE sentinelx_migrator REVOKE ALL PRIVILEGES ON SCHEMAS FROM :"application_role", PUBLIC;

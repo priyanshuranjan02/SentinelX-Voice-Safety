@@ -1,3 +1,4 @@
+
 """Compose topology assertions; mocked/static configuration tests."""
 
 from pathlib import Path
@@ -21,7 +22,10 @@ def test_migrations_gate_api_publisher_and_consumer_startup():
     assert consumer_grace_seconds >= settings.consumer_shutdown_timeout_seconds
     assert "postgres_data:/var/lib/postgresql/data" in services["postgres"]["volumes"]
     assert "redis_data:/data" in services["redis"]["volumes"]
-    assert services["migrate"]["environment"].keys() == {"MIGRATION_DATABASE_URL"}
+    assert services["migrate"]["environment"].keys() == {
+        "APP_ENV", "PRODUCER_CREDENTIAL_AUTHENTICATION_ENABLED", "MIGRATION_DATABASE_URL",
+    }
+    assert "${APP_ENV:?" in services["api"]["environment"]["APP_ENV"]
     assert services["postgres"]["ports"] == ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"]
     assert services["redis"]["ports"] == ["127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"]
     assert services["api"]["ports"] == ["127.0.0.1:${API_HOST_PORT:-8000}:8000"]
@@ -46,8 +50,17 @@ def test_migrations_gate_api_publisher_and_consumer_startup():
         assert "POLICY_ADMIN_DATABASE_URL" not in services[name]["environment"]
         assert "RISK_ADMIN_DATABASE_URL" not in services[name]["environment"]
         assert "WORKOS_API_KEY" not in services[name]["environment"]
+        assert "WORKOS_PREVIOUS_COOKIE_PASSWORD" not in services[name]["environment"]
         assert "CREDENTIAL_ISSUER_DATABASE_URL" not in services[name]["environment"]
         assert "sentinelx_credential_issuer" not in str(services[name]["environment"])
+    for name in ("finding-projector", "risk-projector"):
+        for variable in (
+            "RISK_MODEL_SCOPE",
+            "RISK_MODEL_SCOPE_ID",
+            "RISK_MODEL_ID",
+            "RISK_MODEL_VERSION",
+        ):
+            assert variable in services[name]["environment"]
     assert "CREDENTIAL_ISSUER_DATABASE_URL" not in services["api"]["environment"]
     assert "POLICY_ADMIN_DATABASE_URL" not in services["api"]["environment"]
     assert "RISK_ADMIN_DATABASE_URL" not in services["api"]["environment"]
@@ -83,6 +96,7 @@ def test_task012_override_routes_all_workers_and_healthcheck_to_disposable_datab
         assert "PRODUCER_CREDENTIAL_PEPPER" not in services[name]["environment"]
         assert "POLICY_ADMIN_DATABASE_URL" not in services[name]["environment"]
         assert "RISK_ADMIN_DATABASE_URL" not in services[name]["environment"]
+    assert services["demo"]["environment"]["TASK012_API_DATABASE_URL"] == expected_api
     assert "TASK012_POLICY_ADMIN_DATABASE_URL" in services["demo"]["environment"]
     assert "TASK012_CREDENTIAL_ISSUER_DATABASE_URL" in services["demo"]["environment"]
     assert services["demo"]["environment"]["TASK012_EXECUTION_CONTEXT"] == "compose"
@@ -93,3 +107,12 @@ def test_task012_override_routes_all_workers_and_healthcheck_to_disposable_datab
     assert services["api"]["ports"] == ["127.0.0.1:${TASK012_API_PORT:-58000}:8000"]
     assert services["api"]["environment"]["EVENT_INGEST_IP_REQUESTS_PER_MINUTE"] == "100000"
     assert services["api"]["environment"]["EVENT_INGEST_CREDENTIAL_REQUESTS_PER_MINUTE"] == "100000"
+
+def test_local_redis_inputs_are_service_specific():
+    services = yaml.safe_load(Path("docker-compose.yml").read_text())["services"]
+    for service, prefix in (("api", "API"), ("outbox-publisher", "PUBLISHER"), ("event-consumer", "CONSUMER")):
+        assert services[service]["environment"]["REDIS_URL"] == (
+            "${" + prefix + "_REDIS_URL:-redis://redis:6379/0}"
+        )
+    for service in ("migrate", "finding-projector", "risk-projector"):
+        assert "REDIS_URL" not in services[service]["environment"]
